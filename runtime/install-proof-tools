@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Install staged proof-tools into stopped guest disks; expand system root to 8GiB if needed."""
+from pathlib import Path
+import subprocess,shutil,tempfile
+state=Path('/var/lib/agora-runtime');vendor=Path('/usr/local/lib/agora-hypervisor/guest/proof-tools');source=Path(__file__).resolve().parent/'guest'
+subprocess.run(['systemctl','stop','agora-runtime-manager.service'],check=True)
+try:
+ active=subprocess.check_output(['systemctl','list-units','--type=service','--state=active','--plain','--no-legend','agora-runtime@*.service'],text=True)
+ if active.strip():raise RuntimeError('Active guests exist; no disks modified')
+ for disk in [state/'base.raw',*sorted((state/'canvases').glob('*/guest.raw'))]:
+  if not disk.exists():continue
+  if disk.name=='guest.raw':
+   with disk.open('r+b') as f:f.truncate(max(disk.stat().st_size,8*1024**3))
+   check=subprocess.run(['e2fsck','-f','-p',str(disk)])
+   if check.returncode>1:raise RuntimeError('Filesystem check failed')
+   subprocess.run(['resize2fs',str(disk)],check=True)
+  with tempfile.TemporaryDirectory(prefix='agora-proof-install-') as directory:
+   subprocess.run(['mount','-o','loop,rw,nosuid,nodev,noexec',str(disk),directory],check=True)
+   try:
+    root=Path(directory);tools=root/'opt/agora/proof'
+    if tools.exists():shutil.rmtree(tools)
+    shutil.copytree(vendor,tools,symlinks=True)
+    for name in ['proof_notebook.py','notebook_worker.py']:shutil.copy2(source/name,root/'usr/local/lib'/name)
+    subprocess.run(['sync','-f',directory],check=True);print('Installed',disk.parent.name,flush=True)
+   finally:subprocess.run(['umount',directory],check=True)
+finally:subprocess.run(['systemctl','start','agora-runtime-manager.service'],check=True)

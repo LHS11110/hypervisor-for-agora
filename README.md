@@ -520,3 +520,33 @@ Root-only real-VM regression: `python3 runtime/tests/notebook_integration.py`. I
 설치는 비대화식이며 저장된 패키지는 같은 캔버스 VM에서 공유되고 재시작 후에도 유지됩니다. 오래 걸리는 설치는 터미널을 사용하세요. 코드 객체의 실행 시간 제한은 그대로 적용됩니다. 공개 저장소 연결은 HTTPS를 사용하며 별도 외부 수신 포트를 열지 않습니다. 기존 실행 중 VM은 에이전트 적용을 위한 한 번의 재시작이 필요하며, 이때 파일은 유지되지만 실행 중 프로세스와 커널 변수는 초기화됩니다.
 
 검증: `python3 runtime/tests/apt_integration.py`는 전용 테스트 VM에서 사용자 권한 설치, 잘못된 관리자 옵션 거부와 재시작 후 패키지 유지를 확인한 뒤 테스트 VM만 삭제합니다.
+
+### Lean 4 / Rocq notebook cells
+
+Notebook code cells can select Python, Lean 4 or Rocq. The proof languages are stored as `%%lean4 CELL_ID` / `%%rocq CELL_ID` headers, so existing notebook schemas and WebSocket transport remain compatible. The guest notebook worker dispatches proof cells to real CLI checkers, keeping separate successful source maps per notebook and language. Re-executing an edited cell replaces its source and checks the combined document. Failed cells do not replace the successful environment. Reset clears both Python and proof histories. This is document rechecking, not a native Lean/Rocq Jupyter kernel or an incremental LSP session. Removing a cell requires resetting the notebook to discard its previously accepted definition.
+
+Bundled tools: Lean 4.10.0 (`leanprovercommunity/lean4:2024-08-20`) and Rocq 9.1.1 (`rocq/rocq-prover:9.1.1`). Sources: https://lean-lang.org/ and https://github.com/rocq-prover/rocq . Existing installations stage tool prefixes under `/usr/local/lib/agora-hypervisor/guest/proof-tools/{lean,rocq}` and run `runtime/install-proof-tools` while guests are stopped; this expands existing system disks to at least 8GiB if necessary. It preserves workspace data. New guest builds include the toolchains in `/opt/agora/proof`. The host runtime manager must be running after installation. `runtime/update-agent` updates notebook dispatch scripts in offline disks; `runtime/agent_update.py` also provisions staged tools for stopped guests missing them.
+
+Each proof check has a 12-second timeout, 64KiB output limit and 1MiB accumulated source limit, under the existing VM/cgroup limits. At most four proof notebooks are retained per worker. Lean `sorry` and Rocq `Admitted` follow the tools' normal behavior: a successful process exit alone is not a guarantee that a proof has no admitted assumptions. Python and proof-language variables are separate.
+
+Examples:
+
+```lean
+%%lean4 first
+def addOne (n : Nat) := n + 1
+```
+```lean
+%%lean4 second
+example : addOne 1 = 2 := by rfl
+```
+```coq
+%%rocq first
+Definition addOne (n : nat) := n + 1.
+```
+```coq
+%%rocq second
+Example addOne_test : addOne 1 = 2.
+Proof. reflexivity. Qed.
+```
+
+Proof cells also return a sandboxed two-column HTML report: real goal states on the left, checked cell source and compiler diagnostics on the right. Lean goals are queried from the installed Lean language server via `$/lean/plainGoal` at the start/end of up to 32 source lines (8 seconds maximum). Rocq goal transitions come from a bounded `rocq repl` replay of the same document. The report is collected after execution, not a live debugger, and an unavailable goal query is distinguished from proof-check failure. Goal/report text is HTML escaped and bounded; existing notebook HTML sandbox/CSP is unchanged. Narrow output views stack the panels vertically. A successful Lean/Rocq CLI check remains the authority for the saved proof source, independent of the optional goal query.

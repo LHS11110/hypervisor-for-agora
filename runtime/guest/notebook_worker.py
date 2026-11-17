@@ -1,6 +1,7 @@
 """Jupyter messaging client. Runs as the workspace user inside the canvas VM."""
 import json,os,socket,sys,time,queue
-from jupyter_client import KernelManager
+from proof_notebook import ProofNotebook
+proofs=ProofNotebook()
 control=socket.socket(fileno=int(sys.argv[1]));kernels={};access_times={}
 LIMIT=262144
 
@@ -15,7 +16,9 @@ def stop(key):
 
 def execute(request):
  key=request['notebook']
- if request['operation']=='reset':stop(key);return {'outputs':[],'executionCount':None,'exitCode':0,'reset':True}
+ if request['operation']=='reset':proofs.reset(key);stop(key);return {'outputs':[],'executionCount':None,'exitCode':0,'reset':True}
+ if request['code'].startswith(('%%lean4','%%rocq')):return proofs.execute(key,request['code'])
+ from jupyter_client import KernelManager
  if key not in kernels:
   if len(kernels)>=4:stop(min(access_times,key=access_times.get))
   km=KernelManager(kernel_name='python3');km.kernel_spec.argv=[sys.executable,'-m','ipykernel_launcher','-f','{connection_file}']
