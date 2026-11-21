@@ -131,7 +131,7 @@ sudo bash runtime/prepare-guest /var/lib/agora-runtime/next
 sudo bash runtime/upgrade-guest /var/lib/agora-runtime/next
 ```
 
-롤백 디스크는 `/var/lib/agora-runtime/backup-<시각>`에 있습니다. 검증 후 운영자가
+롤백 디스크는 `/var/lib/agora-runtime/backups/backup-<시각>`에 있습니다. `scripts/relocate-runtime-storage.sh`로 VM 디스크를 옮긴 호스트에서는 이 디렉터리도 같은 데이터 디스크에 바인드 마운트되어 루트 디스크를 채우지 않습니다. 업그레이드는 모든 롤백 복사본이 들어갈 공간이 없으면 VM을 중지하기 전에 중단합니다. 검증 후 운영자가
 별도로 정리합니다. 이미지 업그레이드에는 기존 디스크와 새 이미지 복사본을 위한 여유
 공간이 필요합니다.
 

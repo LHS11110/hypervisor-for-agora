@@ -227,6 +227,13 @@ def fsync_directory(path):
     finally:os.close(descriptor)
 
 
+def rollback_backups():
+    """Upgrade rollback disk folders: legacy STATE/backup-* and STATE/backups/backup-*.
+
+    upgrade-guest writes to STATE/backups, which relocated hosts bind-mount onto the
+    VM disk filesystem; deleting a canvas must purge its disk from both locations."""
+    return [*STATE.glob('backup-*'),*(STATE/'backups').glob('backup-*')]
+
 def delete_runtime(canvas_id):
     # The backend calls this only for a committed canvas deletion. A durable marker
     # prevents an already-authorized, delayed code request from recreating its VM.
@@ -243,7 +250,7 @@ def delete_runtime(canvas_id):
     for folder,suffixes in [('settings',['.json','.next']),('launch',['.env','.next'])]:
         for suffix in suffixes:(STATE/folder/f'{canvas_id}{suffix}').unlink(missing_ok=True)
         fsync_directory(STATE/folder)
-    for backup in STATE.glob('backup-*'):
+    for backup in rollback_backups():
         if backup.is_dir() and not backup.is_symlink():
             (backup/f'{canvas_id}.raw').unlink(missing_ok=True)
             fsync_directory(backup)

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Move Agora runtime VM disks (/var/lib/agora-runtime/canvases) to a larger data mount and bind-mount
+# Move Agora runtime VM disks (/var/lib/agora-runtime/canvases) and upgrade rollback disks
+# (/var/lib/agora-runtime/backups) to a larger data mount and bind-mount
 # them back at the same path. The runtime manager, its systemd sandbox (ReadWritePaths) and the per-canvas
 # units keep using /var/lib/agora-runtime/canvases unchanged; only the backing filesystem moves.
 #
@@ -27,7 +28,30 @@ fi
 DATA="${1:-/mnt/nvme-data}"
 DST="$DATA/agora-runtime/canvases"
 mountpoint -q "$DATA" || { echo "$DATA is not a mounted filesystem" >&2; exit 1; }
-if mountpoint -q "$SRC"; then echo "$SRC is already a mount:"; findmnt "$SRC"; exit 0; fi
+# Upgrade rollback disks (runtime/upgrade-guest writes STATE/backups) go to the same data
+# filesystem, so an image upgrade never fills the root disk with a copy of every VM disk.
+BSRC=/var/lib/agora-runtime/backups
+BDST="$DATA/agora-runtime/backups"
+BUNIT_NAME=$(systemd-escape --path --suffix=mount "$BSRC")
+relocate_backups() {
+  if mountpoint -q "$BSRC"; then echo "$BSRC is already a mount:"; findmnt "$BSRC"; return 0; fi
+  install -d -m 0700 -o root -g root "$DATA/agora-runtime" "$BDST" "$BSRC"
+  # Move any existing rollback folders before mounting over the directory.
+  if [[ -n "$(ls -A "$BSRC")" ]]; then mv -- "$BSRC"/* "$BDST"/; fi
+  local data_unit; data_unit=$(systemd-escape --path --suffix=mount "$DATA")
+  printf '%s\n' '[Unit]' \
+    "Description=Agora runtime upgrade rollback disks on $DATA" \
+    "Requires=$data_unit" "After=$data_unit" 'Before=agora-runtime-manager.service' '' \
+    '[Mount]' "What=$BDST" "Where=$BSRC" 'Type=none' 'Options=bind' '' \
+    '[Install]' 'WantedBy=local-fs.target' > "/etc/systemd/system/$BUNIT_NAME"
+  install -d /etc/systemd/system/agora-runtime-manager.service.d
+  printf '[Unit]\nRequiresMountsFor=%s\n' "$BSRC" > /etc/systemd/system/agora-runtime-manager.service.d/11-relocated-backups.conf
+  systemctl daemon-reload
+  systemctl enable --now "$BUNIT_NAME"
+  mountpoint -q "$BSRC" || { echo "backups bind mount failed" >&2; return 1; }
+  findmnt "$BSRC"
+}
+if mountpoint -q "$SRC"; then echo "$SRC is already a mount:"; findmnt "$SRC"; relocate_backups; exit 0; fi
 [[ -d "$SRC" ]] || { echo "$SRC does not exist" >&2; exit 1; }
 
 need=$(du -sx --block-size=1 "$SRC" | cut -f1)
@@ -90,5 +114,6 @@ mountpoint -q "$SRC" || { echo "bind mount failed; restore with: rmdir $SRC && m
 systemctl start agora-runtime-manager.service
 for u in "${running[@]}"; do systemctl start "$u"; done
 findmnt "$SRC"
+relocate_backups
 python3 -c "import shutil;print('free for VM disks:', shutil.disk_usage('$SRC').free // 1024**3, 'GiB')"
 echo "done. Old copy kept at $OLD — after checking the VMs, run: sudo $0 --purge-old"

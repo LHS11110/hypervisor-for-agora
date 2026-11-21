@@ -7,7 +7,20 @@ STATE=/var/lib/agora-runtime
 NEW=${1:?Pass the directory produced by prepare-guest}
 [[ -f "$NEW/base.raw" && -f "$NEW/vmlinuz" ]] || exit 1
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-BACKUP="$STATE/backup-$STAMP"
+# Rollback disks live in STATE/backups. Hosts that relocated VM storage bind-mount it
+# onto the same large filesystem (scripts/relocate-runtime-storage.sh), so a full set of
+# rollback copies never lands on the root disk.
+BACKUP_ROOT="$STATE/backups"
+install -d -m 0700 "$BACKUP_ROOT"
+BACKUP="$BACKUP_ROOT/backup-$STAMP"
+# Refuse before touching any VM if the rollback copies cannot fit (sparse copies need
+# only the allocated blocks), keeping 4 GiB spare on that filesystem.
+NEEDED=$(( $(du -s --block-size=1 "$STATE/base.raw" | cut -f1) + 4 * 1024 * 1024 * 1024 ))
+for disk in "$STATE"/canvases/*/guest.raw; do
+  [[ -f "$disk" ]] && NEEDED=$(( NEEDED + $(du -s --block-size=1 "$disk" | cut -f1) ))
+done
+FREE=$(df --output=avail -B1 "$BACKUP_ROOT" | tail -1)
+(( FREE >= NEEDED )) || { printf 'Insufficient space for rollback disks in %s: need %s, free %s.\n' "$BACKUP_ROOT" "$(numfmt --to=iec "$NEEDED")" "$(numfmt --to=iec "$FREE")" >&2; exit 1; }
 mkdir -p "$BACKUP"
 TEMP=$(mktemp -d "$STATE/.upgrade.XXXXXXXX")
 mkdir "$TEMP/old" "$TEMP/new"
