@@ -12,7 +12,7 @@ class PtySession:
   self.group=CGROUP_ROOT/str(time.monotonic_ns());self.group.mkdir()
   (self.group/'pids.max').write_text('128');(self.group/'memory.max').write_text(str(512*1024**2));(self.group/'cpu.max').write_text('100000 100000')
   try:
-   self.process=subprocess.Popen([sys.executable,'-I',str(Path(__file__).resolve()),'--child',str(self.group)],stdin=slave,stdout=slave,stderr=slave,cwd=WORKSPACE,env={'HOME':'/workspace','TERM':'xterm-256color','LANG':'C.UTF-8','PATH':'/opt/agora/python-tools:/workspace/.local/bin:/usr/local/bin:/usr/bin:/bin','AGORA_PYTHON_ENGINE':python_engine,'PS1':'\\u@canvas:\\w\\$ '},start_new_session=True)
+   self.process=subprocess.Popen([sys.executable,'-I',str(Path(__file__).resolve()),'--child',str(self.group)],stdin=slave,stdout=slave,stderr=slave,cwd=WORKSPACE,env={'HOME':'/workspace','TERM':'xterm-256color','LANG':'C.UTF-8','PATH':'/workspace/.cli-agent/global/bin:/opt/node/22/bin:/opt/agora/python-tools:/workspace/.local/bin:/usr/local/bin:/usr/bin:/bin','AGORA_PYTHON_ENGINE':python_engine,'PS1':'\\u@canvas:\\w\\$ '},start_new_session=True)
   finally:os.close(slave)
   os.set_blocking(self.master,False);self.resize(cols,rows)
   self.thread=threading.Thread(target=self.read,daemon=True);self.thread.start()

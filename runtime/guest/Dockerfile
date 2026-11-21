@@ -33,6 +33,9 @@ COPY --from=python313 /usr/local /opt/python/3.13
 COPY --from=python314 /usr/local /opt/python/3.14
 COPY --from=python315 /usr/local /opt/python/3.15
 COPY --from=node22 /usr/local/bin/node /opt/node/22/bin/node
+COPY --from=node22 /usr/local/lib/node_modules /opt/node/22/lib/node_modules
+COPY --from=node22 /usr/local/bin/npm /opt/node/22/bin/npm
+COPY --from=node22 /usr/local/bin/npx /opt/node/22/bin/npx
 COPY --from=node24 /usr/local/bin/node /opt/node/24/bin/node
 COPY --from=jdk17 /opt/java/openjdk /opt/jdk/17
 COPY --from=jdk21 /opt/java/openjdk /opt/jdk/21
@@ -40,10 +43,10 @@ COPY --from=jdk25 /opt/java/openjdk /opt/jdk/25
 COPY --from=jdk17 /tmp/java-worker /opt/agora/java
 COPY --from=native-builder /tmp/agora-native-worker /usr/local/bin/agora-native-worker
 COPY --from=native-builder /tmp/agora-native-worker-21 /usr/local/bin/agora-native-worker-21
-COPY workspace.py workspace-crdt.cjs package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py artifact_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
+COPY cli_agent.py workspace.py workspace-crdt.cjs package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py artifact_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
 RUN mv /usr/local/lib/runner.py /usr/local/lib/agora-runner.py
 COPY init /usr/local/sbin/agora-init
-RUN chmod 0755 /usr/local/sbin/agora-init && chmod 0644 /usr/local/lib/*worker* /usr/local/lib/agora-runner.py
+RUN chmod 0755 /usr/local/sbin/agora-init /usr/local/lib/cli_agent.py && chmod 0644 /usr/local/lib/*worker* /usr/local/lib/agora-runner.py
 
 # Cache the trusted resolver plugin so fresh VMs only fetch application dependencies.
 RUN mkdir -p /opt/agora/maven/repository /tmp/maven-warm \

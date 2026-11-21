@@ -123,7 +123,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','cli_agent.py')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 
@@ -493,6 +493,142 @@ def terminal_attach(request, handler):
                 refreshed=time.monotonic()
     finally:guest.close()
 
+def cli_agent_exchange(request, handler):
+    canvas_id = request.get('canvasId')
+    if type(canvas_id) is not int or not 0 < canvas_id <= 2147483647:
+        raise ValueError('Invalid canvas')
+    operation = request.get('operation')
+    if operation not in ('status', 'install', 'uninstall', 'run'):
+        raise ValueError('Invalid CLI agent operation')
+    if (STATE / 'deleted' / str(canvas_id)).exists():
+        raise ValueError('삭제된 캔버스의 실행 환경입니다.')
+
+    if operation in ('install', 'uninstall'):
+        if request.get('cli_tool') not in ('claude', 'codex', 'gemini', 'opencode'):
+            raise ValueError('Invalid CLI tool')
+    elif operation == 'run':
+        if request.get('cli_tool') not in ('claude', 'codex', 'gemini', 'opencode', 'custom'):
+            raise ValueError('Invalid CLI tool')
+        message = request.get('message')
+        if not isinstance(message, str) or not 1 <= len(message) <= 24000:
+            raise ValueError('Invalid CLI agent message')
+        for opt_key, limit in (('cli_model', 128), ('cli_command', 512), ('api_key', 4096)):
+            val = request.get(opt_key)
+            if val is not None and (not isinstance(val, str) or len(val) > limit):
+                raise ValueError(f'Invalid {opt_key}')
+
+    with guard:
+        vm_lock = locks.setdefault(canvas_id, threading.Lock())
+    directory = CANVASES / str(canvas_id)
+    unit = f'agora-runtime@{canvas_id}.service'
+    if running(unit):
+        version = agent_version()
+        marker = directory / 'agent-version'
+        if version and (not marker.exists() or marker.read_text() != version):
+            if not vm_lock.acquire(blocking=False):
+                return {'error': 'CLI_AGENT_UPGRADE_REQUIRED', 'message': '실행 중인 작업이 끝난 뒤 다시 시도해주세요.'}
+            try:
+                if (STATE / 'deleted' / str(canvas_id)).exists():
+                    raise ValueError('Deleted canvas')
+                if running(unit):
+                    command('systemctl', 'stop', unit)
+                path = prepare(canvas_id)
+            finally:
+                vm_lock.release()
+        else:
+            path = directory / 'vsock'
+    else:
+        with vm_lock:
+            if (STATE / 'deleted' / str(canvas_id)).exists():
+                raise ValueError('Deleted canvas')
+            path = prepare(canvas_id)
+
+    with guard:
+        if canvas_id not in locks or (STATE / 'deleted' / str(canvas_id)).exists():
+            raise Unavailable('Deleted runtime')
+        last_used[canvas_id] = time.monotonic()
+
+    guest = None
+    deadline = time.monotonic() + 25
+    while True:
+        try:
+            guest = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            guest.settimeout(15)
+            guest.connect(str(path))
+            guest.sendall(b'CONNECT 5004\n')
+            reply = bytearray()
+            while not reply.endswith(b'\n') and len(reply) < 1024:
+                chunk = guest.recv(1024)
+                if not chunk:
+                    raise OSError('Guest not ready')
+                reply.extend(chunk)
+            if not reply.startswith(b'OK '):
+                raise OSError('Guest not ready')
+            break
+        except (ConnectionRefusedError, FileNotFoundError, OSError) as error:
+            if guest is not None:
+                guest.close()
+                guest = None
+            if time.monotonic() >= deadline:
+                raise Unavailable('Guest did not become ready') from error
+            time.sleep(0.2)
+
+    try:
+        guest_payload = {k: v for k, v in request.items() if k not in ('canvasId', 'action')}
+        guest.sendall((json.dumps(guest_payload, ensure_ascii=True) + '\n').encode('utf-8'))
+        guest.setblocking(False)
+        overall_deadline = time.monotonic() + (225 if operation in ('run', 'install') else 35)
+        refreshed = time.monotonic()
+        pending = bytearray()
+
+        while True:
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                raise Unavailable('CLI agent timed out')
+            if b'\n' not in pending:
+                readable, _, _ = select.select([guest], [], [], min(remaining, 1.0))
+                if time.monotonic() - refreshed >= 5:
+                    with guard:
+                        if canvas_id not in locks or (STATE / 'deleted' / str(canvas_id)).exists():
+                            raise Unavailable('Deleted runtime')
+                        last_used[canvas_id] = time.monotonic()
+                    refreshed = time.monotonic()
+                if not readable:
+                    continue
+                chunk = guest.recv(16384)
+                if not chunk:
+                    raise Unavailable('Guest connection lost during CLI agent execution')
+                pending.extend(chunk)
+                if len(pending) > 1_000_000:
+                    raise Unavailable('CLI agent response too large')
+            while b'\n' in pending:
+                line_bytes, _, tail = pending.partition(b'\n')
+                pending = bytearray(tail)
+                frame = json.loads(line_bytes)
+                ftype = frame.get('type') if isinstance(frame, dict) else None
+                if ftype == 'output':
+                    handler.wfile.write(line_bytes + b'\n')
+                    handler.wfile.flush()
+                    continue
+                if ftype == 'tool':
+                    handler.wfile.write(line_bytes + b'\n')
+                    handler.wfile.flush()
+                    handler.connection.settimeout(45)
+                    tool_reply = handler.rfile.readline(MAX_REQUEST + 1)
+                    if not tool_reply or not tool_reply.endswith(b'\n') or len(tool_reply) > MAX_REQUEST:
+                        raise Unavailable('Host tool reply invalid')
+                    guest.setblocking(True)
+                    guest.settimeout(15)
+                    guest.sendall(tool_reply)
+                    guest.setblocking(False)
+                    continue
+                handler.wfile.write(line_bytes + b'\n')
+                handler.wfile.flush()
+                return None
+    finally:
+        guest.close()
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(30)
@@ -506,6 +642,12 @@ class Handler(socketserver.StreamRequestHandler):
                 if not terminal_slots.acquire(blocking=False):raise Unavailable('Terminal stream capacity reached')
                 try:terminal_attach(request,self)
                 finally:terminal_slots.release()
+                return
+            if isinstance(request,dict) and request.get('action')=='cli_agent':
+                result = cli_agent_exchange(request, self)
+                if result is None:
+                    return
+                self.wfile.write(json.dumps(result, ensure_ascii=True).encode() + b'\n')
                 return
             disconnected = False
             def send_output(text):
