@@ -29,12 +29,14 @@ install -m 0644 "$STATE/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/v
 install -m 0644 "$ROOT/runtime/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
 install -d -m 0755 /usr/local/lib/agora-hypervisor/guest
 install -m 0644 "$ROOT/runtime/guest/runner.py" "$ROOT/runtime/guest/terminal.py" "$ROOT/runtime/guest/notebook.py" "$ROOT/runtime/guest/notebook_worker.py" "$ROOT/runtime/guest/proof_notebook.py" "$ROOT/runtime/guest/package_manager.py" "$ROOT/runtime/guest/workspace.py" "$ROOT/runtime/guest/workspace-crdt.cjs" /usr/local/lib/agora-hypervisor/guest/
+install -m 0755 "$ROOT/runtime/guest/cli_agent.py" /usr/local/lib/agora-hypervisor/guest/cli_agent.py
 install -m 0644 "$ROOT/runtime/agent_update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
 install -m 0644 "$ROOT/runtime/agora-runtime-agent@.service" /etc/systemd/system/agora-runtime-agent@.service
 install -m 0644 "$ROOT/runtime/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
 install -m 0644 "$ROOT/runtime/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
 install -m 0644 "$ROOT/runtime/agora-runtime-manager.service" /etc/systemd/system/agora-runtime-manager.service
-systemd-analyze verify /etc/systemd/system/agora-runtime@.service /etc/systemd/system/agora-runtime-manager.service /etc/systemd/system/agora-runtime-network@.service /etc/systemd/system/agora-runtime-egress.service
+# Run generators so fstab mounts (e.g. a relocated canvases bind mount) resolve.
+systemd-analyze verify --generators=yes /etc/systemd/system/agora-runtime@.service /etc/systemd/system/agora-runtime-manager.service /etc/systemd/system/agora-runtime-network@.service /etc/systemd/system/agora-runtime-egress.service
 systemctl daemon-reload
 systemctl enable --now agora-runtime-egress.service agora-runtime-manager.service
 systemctl is-active --quiet agora-runtime-manager.service

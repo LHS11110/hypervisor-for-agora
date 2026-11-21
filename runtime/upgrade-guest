@@ -80,7 +80,8 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 install -m 0644 "$ROOT/runtime/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
 install -m 0644 "$ROOT/runtime/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
 install -m 0644 "$ROOT/runtime/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
-systemd-analyze verify /etc/systemd/system/agora-runtime@.service
+# Run generators so fstab mounts (e.g. a relocated canvases bind mount) resolve.
+systemd-analyze verify --generators=yes /etc/systemd/system/agora-runtime@.service
 systemctl daemon-reload
 systemctl start agora-runtime-manager.service
 for unit in "${ACTIVE[@]}"; do systemctl start "$unit"; done
