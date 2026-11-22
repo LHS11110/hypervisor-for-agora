@@ -371,6 +371,10 @@ def ensure_shared_memory():
 
 
 def serve():
+    try:
+        subprocess.run(['mount', '-o', 'remount,hidepid=2', '/proc'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
     ensure_shared_memory()
     import threading
     spec=importlib.util.spec_from_file_location('agora_packages',Path(__file__).with_name('package_manager.py'))
@@ -382,9 +386,6 @@ def serve():
     spec = importlib.util.spec_from_file_location('agora_workspace', Path(__file__).with_name('workspace.py'))
     workspace = importlib.util.module_from_spec(spec); spec.loader.exec_module(workspace)
     threading.Thread(target=workspace.serve, daemon=True).start()
-    spec = importlib.util.spec_from_file_location('agora_cli_agent', Path(__file__).with_name('cli_agent.py'))
-    cli_agent = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli_agent); cli_agent.setup()
-    threading.Thread(target=cli_agent.CliAgentService(resource_limits()).serve, daemon=True).start()
     listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     listener.bind((socket.VMADDR_CID_ANY, 5000))
     listener.listen(8)
