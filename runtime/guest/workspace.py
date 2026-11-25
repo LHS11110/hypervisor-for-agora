@@ -10,18 +10,23 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
 MAX_FILE = 131072
+CHUNK_SIZE = 98304
+MAX_TRANSFER = 8 * 1024 * 1024
 MAX_DOCUMENT = 262144
 READS = {'stat', 'list', 'read'}
 OPERATIONS = READS | {'write', 'mkdir', 'rename', 'delete'}
+TRANSFERS = {'read_chunk', 'stage_chunk', 'commit_chunks', 'abort_chunks'}
 
 
 class WorkspaceError(Exception):
@@ -127,6 +132,110 @@ class Workspace:
         if len(data) > MAX_FILE:
             raise WorkspaceError('FILE_TOO_LARGE')
         return data
+
+    def transfer(self, request):
+        operation, path = request['operation'], request.get('path')
+        parts(path)
+        if operation == 'read_chunk':
+            offset = request.get('offset')
+            if type(offset) is not int or not 0 <= offset <= MAX_TRANSFER:
+                raise WorkspaceError('WORKSPACE_REQUEST_INVALID')
+            info = self.info(path)
+            if info['type'] != 'file':
+                raise WorkspaceError('FILE_TYPE_UNSUPPORTED')
+            if info['size'] > MAX_TRANSFER:
+                raise WorkspaceError('TRANSFER_TOO_LARGE')
+            if (offset or 'version' in request) and request.get('version') != info['resourceId']:
+                raise WorkspaceError('FILE_CONFLICT')
+            with self.parent(path) as (parent, name):
+                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+            with os.fdopen(fd, 'rb') as stream:
+                value = os.fstat(stream.fileno())
+                if not stat.S_ISREG(value.st_mode) or f'{value.st_dev}:{value.st_ino}:{value.st_ctime_ns}' != info['resourceId']:
+                    raise WorkspaceError('FILE_CONFLICT')
+                stream.seek(offset)
+                content = stream.read(CHUNK_SIZE)
+            if self.info(path)['resourceId'] != info['resourceId']:
+                raise WorkspaceError('FILE_CONFLICT')
+            return {'offset': offset, 'size': info['size'], 'version': info['resourceId'],
+                    'content': base64.b64encode(content).decode()}
+
+        token = request.get('transferId')
+        if path == '/' or not isinstance(token, str) or len(token) != 32 or any(c not in '0123456789abcdef' for c in token):
+            raise WorkspaceError('WORKSPACE_REQUEST_INVALID')
+        staged = self.state / ('upload-' + token)
+        if operation == 'abort_chunks':
+            staged.unlink(missing_ok=True)
+            return {}
+        if operation == 'stage_chunk':
+            offset = request.get('offset')
+            content = decode(request.get('content'))
+            if type(offset) is not int or offset < 0 or len(content) > CHUNK_SIZE or offset + len(content) > MAX_TRANSFER:
+                raise WorkspaceError('WORKSPACE_REQUEST_INVALID')
+            if offset == 0:
+                pending = []
+                for upload in self.state.glob('upload-*'):
+                    if time.time() - upload.stat().st_mtime > 900:
+                        upload.unlink()
+                    else:
+                        pending.append(upload)
+                if len(pending) >= 8:
+                    raise WorkspaceError('TRANSFER_BUSY')
+            flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if offset == 0:
+                flags |= os.O_CREAT | os.O_EXCL
+            with os.fdopen(os.open(staged, flags, 0o600), 'wb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise WorkspaceError('TRANSFER_INCOMPLETE')
+                stream.seek(0, os.SEEK_END)
+                if stream.tell() != offset:
+                    raise WorkspaceError('TRANSFER_INCOMPLETE')
+                stream.write(content)
+            return {'offset': offset + len(content)}
+        return self.publish_transfer(path, staged, request)
+
+    def publish_transfer(self, path, staged, request):
+        size = request.get('size')
+        version = request.get('version')
+        if type(size) is not int or not 0 <= size <= MAX_TRANSFER or not isinstance(version, str):
+            raise WorkspaceError('WORKSPACE_REQUEST_INVALID')
+        with self.parent(path) as (parent, name):
+            temporary = '.agora-write-' + uuid.uuid4().hex
+            original = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(original.st_mode) or f'{original.st_dev}:{original.st_ino}:{original.st_ctime_ns}' != version:
+                raise WorkspaceError('FILE_CONFLICT')
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, 'wb') as target:
+                    source_fd = os.open(staged, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                    with os.fdopen(source_fd, 'rb') as source:
+                        value = os.fstat(source.fileno())
+                        if not stat.S_ISREG(value.st_mode) or value.st_size != size:
+                            raise WorkspaceError('TRANSFER_INCOMPLETE')
+                        remaining = size
+                        while remaining:
+                            chunk = source.read(min(remaining, CHUNK_SIZE))
+                            if not chunk:
+                                raise WorkspaceError('TRANSFER_INCOMPLETE')
+                            target.write(chunk)
+                            remaining -= len(chunk)
+                        if source.read(1):
+                            raise WorkspaceError('TRANSFER_INCOMPLETE')
+                    target.flush()
+                    os.fchmod(target.fileno(), stat.S_IMODE(original.st_mode) & 0o777)
+                    os.fsync(target.fileno())
+                    value = os.fstat(target.fileno())
+                if self.info(path)['resourceId'] != version:
+                    raise WorkspaceError('FILE_CONFLICT')
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temporary, dir_fd=parent)
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if (info.st_dev, info.st_ino) != (value.st_dev, value.st_ino):
+                raise WorkspaceError('FILE_CONFLICT')
+            os.fsync(parent)
+        return {'resourceId': f'{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}'}
 
     def merge(self, file_id, content, current=None, incoming=None):
         try:
@@ -235,8 +344,10 @@ class Workspace:
         result = intent['result']
         with self.db:
             if operation == 'write':
+                info = self.info(path)
+                result['resourceId'] = info['resourceId']
                 self.db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)',
-                                (path, result['fileId'], intent['document'], result['etag'], self.info(path)['resourceId'].rsplit(':', 1)[0]))
+                                (path, result['fileId'], intent['document'], result['etag'], info['resourceId'].rsplit(':', 1)[0]))
             if operation in ('rename', 'delete'):
                 rows = self.db.execute('SELECT * FROM files').fetchall()
                 for row in rows:
@@ -251,7 +362,6 @@ class Workspace:
             self.db.execute('DELETE FROM receipts WHERE seq<=?', (seq - 2048,))
             self.db.execute('DELETE FROM intent WHERE id=1')
         if operation == 'delete':
-            import shutil
             if trash.is_dir() and not trash.is_symlink():
                 shutil.rmtree(trash)
             else:
@@ -269,6 +379,9 @@ class Workspace:
         return result
 
     def handle(self, request):
+        if isinstance(request, dict) and isinstance(request.get('operation'), str) and request['operation'] in TRANSFERS:
+            self.recover()
+            return self.transfer(request)
         validate(request)
         self.recover()
         operation, path = request['operation'], request['path']

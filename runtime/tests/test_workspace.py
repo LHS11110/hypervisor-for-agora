@@ -95,6 +95,36 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises((OSError, module.WorkspaceError)):
                 self.call('read', path)
 
+    def test_large_transfer_publishes_only_complete_and_current_content(self):
+        target = self.root / 'file.txt'
+        target.write_bytes(b'original')
+        version = self.call('stat')['resourceId']
+        transfer = {'transferId': '7' * 32}
+        content = b'a' * (module.CHUNK_SIZE - 1) + '한글'.encode() + b'b' * module.CHUNK_SIZE
+        first = content[:module.CHUNK_SIZE]
+        self.call('stage_chunk', offset=0, content=base64.b64encode(first).decode(), **transfer)
+        with self.assertRaisesRegex(module.WorkspaceError, 'TRANSFER_INCOMPLETE'):
+            self.call('commit_chunks', size=len(content), version=version, **transfer)
+        self.assertEqual(target.read_bytes(), b'original')
+        for offset in range(module.CHUNK_SIZE, len(content), module.CHUNK_SIZE):
+            piece = content[offset:offset + module.CHUNK_SIZE]
+            self.call('stage_chunk', offset=offset, content=base64.b64encode(piece).decode(), **transfer)
+        target.write_bytes(b'edited elsewhere')
+        with self.assertRaisesRegex(module.WorkspaceError, 'FILE_CONFLICT'):
+            self.call('commit_chunks', size=len(content), version=version, **transfer)
+        self.assertEqual(target.read_bytes(), b'edited elsewhere')
+        current = self.call('stat')['resourceId']
+        saved = self.call('commit_chunks', size=len(content), version=current, **transfer)
+        self.assertEqual(target.read_bytes(), content)
+        self.call('abort_chunks', **transfer)
+        self.assertEqual(list(self.state.glob('upload-*')), [])
+        first_read = self.call('read_chunk', offset=0)
+        self.assertEqual(first_read['version'], saved['resourceId'])
+        self.assertEqual(base64.b64decode(first_read['content']), first)
+        target.write_bytes(content + b'external edit')
+        with self.assertRaisesRegex(module.WorkspaceError, 'FILE_CONFLICT'):
+            self.call('read_chunk', offset=len(first), version=first_read['version'])
+
     def test_folder_rename_delete_and_destination_conflicts(self):
         self.call('mkdir', '/src')
         self.call('write', '/src/main.lean', content='ZXhhbXBsZQ==', create=True)
