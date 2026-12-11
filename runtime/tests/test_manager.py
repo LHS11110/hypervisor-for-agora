@@ -93,6 +93,20 @@ class ManagerTests(unittest.TestCase):
                     manager.prepare(123)
             self.assertFalse((canvases / '123').exists())
 
+    def test_terminal_account_get_skips_cold_boot_and_upsert_validates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'canvases').mkdir()
+            with patch.object(manager, 'STATE', root), patch.object(manager, 'CANVASES', root / 'canvases'), \
+                 patch.object(manager, 'running', return_value=False), patch.object(manager, 'prepare') as prepare:
+                res = manager.execute({'canvasId': 42, 'action': 'terminal_account', 'owner': 7, 'operation': 'get', 'isAdmin': True, 'nickname': '홍길동'})
+                self.assertFalse(res['exists'])
+                self.assertTrue(res['isAdmin'])
+                prepare.assert_not_called()
+                with self.assertRaises(ValueError):
+                    manager.execute({'canvasId': 42, 'action': 'terminal_account', 'owner': 7, 'operation': 'upsert', 'account': {'username': 'BAD USER', 'password': '12'}})
+                prepare.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

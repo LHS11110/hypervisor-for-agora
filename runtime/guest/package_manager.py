@@ -1,6 +1,6 @@
 #!/usr/local/bin/python3.12 -I
 """Guest-only apt bridge: unprivileged clients, narrowly validated root operations."""
-import base64,json,os,re,selectors,signal,socket,stat,subprocess,sys,threading,time
+import base64,grp,json,os,pwd,re,selectors,signal,socket,stat,subprocess,sys,threading,time
 from pathlib import Path
 SOCKET='/run/agora-packages.sock'
 TOOLS={'apt','apt-get','apt-cache'}
@@ -44,6 +44,15 @@ def setup():
   if target.exists() or target.is_symlink():raise RuntimeError('Package launcher already exists: '+str(target))
   target.symlink_to(source)
 
+def _is_sudo_admin(uid):
+ if uid in (0,1000):return True
+ if uid<2000:return False
+ try:
+  username=pwd.getpwuid(uid).pw_name
+  return username in grp.getgrnam('sudo').gr_mem
+ except KeyError:
+  return False
+
 class PackageService:
  def __init__(self,limits):self.limits=limits;self.lock=threading.Lock();self.slots=threading.BoundedSemaphore(8)
  def send(self,conn,value):conn.sendall(json.dumps(value).encode()+b'\n')
@@ -54,7 +63,7 @@ class PackageService:
   process=None;locked=False;disconnected=False
   try:
    conn.settimeout(10);credentials=conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12);uid=int.from_bytes(credentials[4:8],sys.byteorder)
-   if uid not in (0,1000):raise ValueError('Only the workspace user can manage VM packages')
+   if not _is_sudo_admin(uid):raise ValueError('Only an administrator or the workspace user can manage VM packages')
    with conn.makefile('rb') as reader:line=reader.readline(16385)
    if len(line)>16384 or not line.endswith(b'\n'):raise ValueError('Package request too large')
    command=validated_command(json.loads(line))

@@ -123,7 +123,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 
@@ -262,6 +262,75 @@ def delete_runtime(canvas_id):
     return {'deleted':True}
 
 
+def validate_terminal_account(account):
+    if account is None:
+        return None
+    if not isinstance(account, dict):
+        raise ValueError('Invalid account configuration')
+    allowed = {'username', 'password', 'displayName', 'shell', 'startDir', 'promptMode'}
+    if set(account) - allowed:
+        raise ValueError('Unsupported terminal account field')
+    import re
+    cleaned = {}
+    if 'username' in account and account['username'] is not None:
+        if not isinstance(account['username'], str) or not re.fullmatch(r'[a-z][a-z0-9_-]{1,31}', account['username'].strip().lower()):
+            raise ValueError('Invalid Linux username')
+        cleaned['username'] = account['username'].strip().lower()
+    if 'password' in account and account['password'] not in (None, ''):
+        password = account['password']
+        if not isinstance(password, str) or len(password) < 4 or len(password) > 128 or any(ch in password for ch in ('\x00', '\r', '\n')):
+            raise ValueError('Invalid account password')
+        cleaned['password'] = password
+    if 'displayName' in account and account['displayName'] is not None:
+        if not isinstance(account['displayName'], str) or len(account['displayName']) > 128:
+            raise ValueError('Invalid display name')
+        cleaned['displayName'] = account['displayName'][:64]
+    if 'shell' in account and account['shell'] is not None:
+        if account['shell'] not in ('/bin/bash', '/bin/sh'):
+            raise ValueError('Unsupported shell')
+        cleaned['shell'] = account['shell']
+    if 'startDir' in account and account['startDir'] is not None:
+        if account['startDir'] not in ('workspace', 'home'):
+            raise ValueError('Unsupported start directory')
+        cleaned['startDir'] = account['startDir']
+    if 'promptMode' in account and account['promptMode'] is not None:
+        if account['promptMode'] not in ('username', 'displayName'):
+            raise ValueError('Unsupported prompt mode')
+        cleaned['promptMode'] = account['promptMode']
+    return cleaned
+
+
+def _validate_terminal_identity(request):
+    is_admin = request.get('isAdmin', False)
+    nickname = request.get('nickname', '')
+    if type(is_admin) is not bool or not isinstance(nickname, str) or len(nickname) > 128:
+        raise ValueError('Invalid terminal identity')
+    return is_admin, nickname
+
+
+def _terminal_guest_path(canvas_id, operation, lock, defer_upgrade=False):
+    directory = CANVASES / str(canvas_id)
+    version = agent_version()
+    marker = directory / 'agent-version'
+    if operation in ('open', 'account_upsert') and not defer_upgrade and version and (not marker.exists() or marker.read_text() != version):
+        if not lock.acquire(blocking=False):
+            raise Unavailable('A program is running; retry terminal after it completes')
+        try:
+            if (STATE / 'deleted' / str(canvas_id)).exists():
+                raise ValueError('Deleted canvas')
+            if running(f'agora-runtime@{canvas_id}.service'):
+                command('systemctl', 'stop', f'agora-runtime@{canvas_id}.service')
+            return prepare(canvas_id)
+        finally:
+            lock.release()
+    if running(f'agora-runtime@{canvas_id}.service'):
+        return directory / 'vsock'
+    with lock:
+        if (STATE / 'deleted' / str(canvas_id)).exists():
+            raise ValueError('Deleted canvas')
+        return prepare(canvas_id)
+
+
 def execute(request, on_output=None):
     if not isinstance(request,dict): raise ValueError('Invalid request')
     canvas_id=request.get('canvasId')
@@ -269,11 +338,12 @@ def execute(request, on_output=None):
     stream=request.get('stream',False)
     if type(stream) is not bool: raise ValueError('Invalid stream flag')
     action=request.get('action','execute')
-    shapes={'workspace':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
+    shapes={'workspace':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
             'resources_set':{'canvasId','action','template','revision'},
             'disk_set':{'canvasId','action','sizeGiB','revision'},
             'settings_get':{'canvasId','action'},'settings_set':{'canvasId','action','language','config','revision'}}
-    if action not in shapes or set(request) - ({'stdin','stream'} if action=='execute' else set()) != shapes[action]: raise ValueError('Invalid request')
+    optional = {'stdin', 'stream'} if action == 'execute' else ({'isAdmin', 'nickname', 'account'} if action in ('terminal', 'terminal_account') else set())
+    if action not in shapes or set(request) - optional != shapes[action]: raise ValueError('Invalid request')
     if action=='notebook':
         import re
         if request['operation'] not in ('prepare','execute','reset') or not isinstance(request['notebook'],str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',request['notebook']) or not isinstance(request['code'],str) or len(request['code'].encode())>65536:raise ValueError('Invalid notebook request')
@@ -310,32 +380,51 @@ def execute(request, on_output=None):
                 path=prepare(canvas_id)
         with guard:last_used[canvas_id]=time.monotonic()
         return exchange(path,request['request'],response_timeout=15,port=5003)
+    if action=='terminal_account':
+        if type(request['owner']) is not int or request['owner']<=0:
+            raise ValueError('Invalid account owner')
+        if request['operation'] not in ('get','upsert'):
+            raise ValueError('Invalid account operation')
+        is_admin, nickname = _validate_terminal_identity(request)
+        cleaned_account = validate_terminal_account(request.get('account'))
+        if request['operation']=='upsert' and cleaned_account is None:
+            raise ValueError('Account configuration required')
+        if request['operation']=='get' and not running(f'agora-runtime@{canvas_id}.service') and not (CANVASES/str(canvas_id)/'guest.raw').exists():
+            return {'exists':False,'owner':request['owner'],'isAdmin':is_admin,'displayName':nickname[:64],'shell':'/bin/bash','startDir':'workspace','promptMode':'username','passwordSet':False}
+        with guard:terminal_lock=locks.setdefault(canvas_id,threading.Lock())
+        payload={'operation':'account_'+request['operation'],'owner':request['owner'],'isAdmin':is_admin,'nickname':nickname}
+        if request['operation']=='upsert':
+            payload['account']=cleaned_account
+        path=_terminal_guest_path(canvas_id,payload['operation'],terminal_lock)
+        with guard:
+            if canvas_id not in locks or (STATE/'deleted'/str(canvas_id)).exists():raise Unavailable('Deleted runtime')
+            last_used[canvas_id]=time.monotonic()
+        result=exchange(path,payload,response_timeout=10,port=5001)
+        if result.get('error')=='TERMINAL_CONFIG_INVALID':
+            raise ValueError(result.get('message','Invalid account configuration'))
+        return result
     if action=='terminal':
         import re
         if type(request['owner']) is not int or request['owner']<=0 or not isinstance(request['terminal'],str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',request['terminal']):raise ValueError('Invalid terminal owner or object')
         if request['operation'] not in ('open','poll','input','resize','close') or not isinstance(request['data'],str) or len(request['data'].encode())>8192 or type(request['cols']) is not int or not 2<=request['cols']<=300 or type(request['rows']) is not int or not 2<=request['rows']<=150 or type(request['offset']) is not int or request['offset']<0:raise ValueError('Invalid terminal request')
+        is_admin, nickname = _validate_terminal_identity(request)
+        cleaned_account = validate_terminal_account(request.get('account'))
         with guard:terminal_lock=locks.setdefault(canvas_id,threading.Lock())
         if request['operation']!='open' and not running(f'agora-runtime@{canvas_id}.service'):return {'expired':True}
         payload={key:request[key] for key in ('operation','data','cols','rows','offset')};payload['session']=str(request['owner'])+':'+request['terminal'];payload['pythonEngine']=settings(canvas_id)['languages']['python']['engine']
-        directory=CANVASES/str(canvas_id)
-        version=agent_version();marker=directory/'agent-version'
-        if request['operation']=='open' and not getattr(request_slot,'defer_upgrade',False) and version and (not marker.exists() or marker.read_text()!=version):
-            if not terminal_lock.acquire(blocking=False):raise Unavailable('A program is running; retry terminal after it completes')
-            try:
-                if (STATE/'deleted'/str(canvas_id)).exists():raise ValueError('Deleted canvas')
-                if running(f'agora-runtime@{canvas_id}.service'):command('systemctl','stop',f'agora-runtime@{canvas_id}.service')
-                path=prepare(canvas_id)
-            finally:terminal_lock.release()
-        elif running(f'agora-runtime@{canvas_id}.service'):
-            path=directory/'vsock'
-        else:
-            with terminal_lock:
-                if (STATE/'deleted'/str(canvas_id)).exists():raise ValueError('Deleted canvas')
-                path=prepare(canvas_id)
+        if request['operation']=='open':
+            payload['isAdmin']=is_admin
+            payload['nickname']=nickname
+            if cleaned_account is not None:
+                payload['account']=cleaned_account
+        path=_terminal_guest_path(canvas_id,request['operation'],terminal_lock,defer_upgrade=getattr(request_slot,'defer_upgrade',False))
         with guard:
             if canvas_id not in locks or (STATE/'deleted'/str(canvas_id)).exists():raise Unavailable('Deleted runtime')
             last_used[canvas_id]=time.monotonic()
-        return exchange(path,payload,response_timeout=5,port=5001)
+        result=exchange(path,payload,response_timeout=10 if request['operation']=='open' else 5,port=5001)
+        if result.get('error')=='TERMINAL_CONFIG_INVALID':
+            raise ValueError(result.get('message','Invalid terminal account configuration'))
+        return result
     with guard: lock=locks.setdefault(canvas_id,threading.Lock())
     if not lock.acquire(blocking=False): raise Unavailable('A program is already running in this canvas')
     try:
@@ -471,7 +560,10 @@ def terminal_attach(request, handler):
     initial={**request,'action':'terminal','operation':'open'}
     request_slot.defer_upgrade=True
     try:result=execute(initial)
-    finally:request_slot.defer_upgrade=False
+    finally:
+        request_slot.defer_upgrade=False
+        if isinstance(initial.get('account'), dict):
+            initial['account'].pop('password', None)
     if 'error' in result:raise Unavailable('Terminal could not open')
     if legacy:return terminal_legacy_attach(request,handler,result)
     guest=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);guest.settimeout(5)
@@ -480,7 +572,7 @@ def terminal_attach(request, handler):
         with guest.makefile('rb') as reader:
             if not reader.readline(1024).startswith(b'OK '):raise Unavailable('Terminal guest unavailable')
         payload={key:initial[key] for key in ('data','cols','rows','offset')}
-        payload.update(operation='attach',session=str(request['owner'])+':'+request['terminal'],pythonEngine=settings(canvas_id)['languages']['python']['engine'])
+        payload.update(operation='attach',session=str(request['owner'])+':'+request['terminal'],pythonEngine=settings(canvas_id)['languages']['python']['engine'],isAdmin=bool(request.get('isAdmin',False)),nickname=str(request.get('nickname','')))
         guest.sendall(json.dumps(payload).encode()+b'\n')
         handler.connection.setblocking(False)
         pending=handler.rfile.read1(16384)

@@ -10,7 +10,7 @@ def update(canvas_id):
  canvas_id=str(int(canvas_id));directory=STATE/canvas_id;disk=directory/'guest.raw'
  if subprocess.run(['systemctl','is-active','--quiet',f'agora-runtime@{canvas_id}.service']).returncode==0:raise RuntimeError('Guest must be stopped')
  if not disk.is_file():raise ValueError('Guest disk missing')
- names=('runner.py','terminal.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs')
+ names=('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs')
  version=hashlib.sha256(b''.join((SOURCE/name).read_bytes() for name in names)).hexdigest()
  marker=directory/'agent-version'
  if marker.exists() and marker.read_text()==version:return

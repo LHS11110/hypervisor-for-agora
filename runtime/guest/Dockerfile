@@ -24,10 +24,11 @@ RUN g++ -std=c++17 /tmp/native_worker.cpp -I/usr/lib/llvm-19/include -L/usr/lib/
 FROM python:3.12-slim-trixie
 COPY --from=native-builder /usr/share/keyrings/llvm.gpg /usr/share/keyrings/llvm.gpg
 COPY --from=native-builder /etc/apt/sources.list.d/llvm.list /etc/apt/sources.list.d/llvm.list
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs gcc g++ clang-19 clang-21 libclang-cpp19 libclang-cpp21 kmod util-linux iproute2 ca-certificates maven \
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs gcc g++ clang-19 clang-21 libclang-cpp19 libclang-cpp21 kmod util-linux iproute2 ca-certificates maven sudo \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /workspace /sys/fs/cgroup /runtime-modules /opt/agora/java \
-    && chown 1000:1000 /workspace
+    && mkdir -p /workspace /sys/fs/cgroup /runtime-modules /opt/agora/java /var/lib/agora-accounts \
+    && groupadd -f -g 1000 agora-workspace \
+    && chown 1000:1000 /workspace && chmod 2775 /workspace && chmod 700 /var/lib/agora-accounts
 COPY --from=python311 /usr/local /opt/python/3.11
 COPY --from=python313 /usr/local /opt/python/3.13
 COPY --from=python314 /usr/local /opt/python/3.14
@@ -43,7 +44,7 @@ COPY --from=jdk25 /opt/java/openjdk /opt/jdk/25
 COPY --from=jdk17 /tmp/java-worker /opt/agora/java
 COPY --from=native-builder /tmp/agora-native-worker /usr/local/bin/agora-native-worker
 COPY --from=native-builder /tmp/agora-native-worker-21 /usr/local/bin/agora-native-worker-21
-COPY workspace.py workspace-crdt.cjs package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py artifact_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
+COPY workspace.py workspace-crdt.cjs package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py accounts.py artifact_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
 RUN mv /usr/local/lib/runner.py /usr/local/lib/agora-runner.py
 COPY init /usr/local/sbin/agora-init
 RUN chmod 0755 /usr/local/sbin/agora-init && chmod 0644 /usr/local/lib/*worker* /usr/local/lib/agora-runner.py
