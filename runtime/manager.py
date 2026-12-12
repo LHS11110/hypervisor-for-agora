@@ -312,7 +312,9 @@ def _terminal_guest_path(canvas_id, operation, lock, defer_upgrade=False):
     directory = CANVASES / str(canvas_id)
     version = agent_version()
     marker = directory / 'agent-version'
-    if operation in ('open', 'account_upsert') and not defer_upgrade and version and (not marker.exists() or marker.read_text() != version):
+    # account_get runs right before open: an outdated guest agent rejects it,
+    # so it must upgrade too or the terminal can never reach open.
+    if operation in ('open', 'account_get', 'account_upsert') and not defer_upgrade and version and (not marker.exists() or marker.read_text() != version):
         if not lock.acquire(blocking=False):
             raise Unavailable('A program is running; retry terminal after it completes')
         try:

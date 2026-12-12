@@ -108,5 +108,21 @@ class ManagerTests(unittest.TestCase):
                 prepare.assert_not_called()
 
 
+    def test_terminal_account_get_upgrades_outdated_guest_agent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'canvases' / '42').mkdir(parents=True)
+            (root / 'canvases' / '42' / 'guest.raw').touch()
+            (root / 'canvases' / '42' / 'agent-version').write_text('old')
+            with patch.object(manager, 'STATE', root), patch.object(manager, 'CANVASES', root / 'canvases'), \
+                 patch.object(manager, 'agent_version', return_value='new'), \
+                 patch.object(manager, 'running', return_value=True), patch.object(manager, 'command') as command, \
+                 patch.object(manager, 'prepare', return_value=root / 'canvases' / '42' / 'vsock') as prepare, \
+                 patch.object(manager, 'exchange', return_value={'exists': False}) as exchange:
+                manager.execute({'canvasId': 42, 'action': 'terminal_account', 'owner': 7, 'operation': 'get'})
+                command.assert_called_once_with('systemctl', 'stop', 'agora-runtime@42.service')
+                prepare.assert_called_once_with(42)
+                self.assertEqual(exchange.call_args.args[1]['operation'], 'account_get')
+
 if __name__ == '__main__':
     unittest.main()
