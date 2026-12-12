@@ -11,6 +11,14 @@ spec.loader.exec_module(accounts)
 
 
 class AccountsTests(unittest.TestCase):
+
+    def test_admin_tools_are_found_without_path(self):
+        # The guest runner has no PATH (init execs it with the kernel's bare environment).
+        with patch.dict(accounts.os.environ, {}, clear=True), patch.object(accounts.subprocess, 'run') as run:
+            accounts._run('groupadd', '-f', 'agora-workspace')
+        env = run.call_args.kwargs['env']
+        self.assertIn('/usr/sbin', env['PATH'].split(':'))
+        self.assertEqual(run.call_args.args[0], ('groupadd', '-f', 'agora-workspace'))
     def test_suggest_username_romanizes_korean_and_avoids_collisions(self):
         self.assertEqual(accounts.suggest_username('홍길동', 7), 'honggildong')
         self.assertEqual(accounts.suggest_username('Alice Kim', 8), 'alice-kim')

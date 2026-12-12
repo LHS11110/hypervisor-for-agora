@@ -162,7 +162,7 @@ class TerminalService:
      if request.get('operation')=='attach':self.attach(conn,request);return
      result=self.handle(request)
     except ValueError as error:result={'error':'TERMINAL_CONFIG_INVALID','message':str(error)[:240]}
-    except (OSError,subprocess.SubprocessError):result={'error':'Terminal unavailable or invalid request'}
+    except (OSError,subprocess.SubprocessError) as error:result={'error':'Terminal unavailable or invalid request','message':f'{type(error).__name__}: {error}'[:240]}
     try:conn.sendall(json.dumps(result).encode()+b'\n')
     except OSError:pass
   finally:slots.release()

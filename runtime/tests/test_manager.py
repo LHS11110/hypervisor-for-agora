@@ -124,5 +124,16 @@ class ManagerTests(unittest.TestCase):
                 prepare.assert_called_once_with(42)
                 self.assertEqual(exchange.call_args.args[1]['operation'], 'account_get')
 
+    def test_terminal_account_guest_failure_is_unavailable_with_its_reason(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'canvases' / '42').mkdir(parents=True)
+            failure = {'error': 'Terminal unavailable or invalid request', 'message': "FileNotFoundError: [Errno 2] No such file or directory: 'groupadd'"}
+            with patch.object(manager, 'STATE', root), patch.object(manager, 'CANVASES', root / 'canvases'), \
+                 patch.object(manager, 'agent_version', return_value=None), patch.object(manager, 'running', return_value=True), \
+                 patch.object(manager, 'exchange', return_value=failure):
+                with self.assertRaisesRegex(manager.Unavailable, 'account_upsert failed: FileNotFoundError'):
+                    manager.execute({'canvasId': 42, 'action': 'terminal_account', 'owner': 7, 'operation': 'upsert', 'account': {'username': 'alice', 'password': 'abcd'}})
+
 if __name__ == '__main__':
     unittest.main()

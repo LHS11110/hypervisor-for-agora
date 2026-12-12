@@ -9,6 +9,7 @@ import socket
 import socketserver
 import select
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -404,6 +405,8 @@ def execute(request, on_output=None):
         result=exchange(path,payload,response_timeout=10,port=5001)
         if result.get('error')=='TERMINAL_CONFIG_INVALID':
             raise ValueError(result.get('message','Invalid account configuration'))
+        if 'error' in result:
+            raise Unavailable(f"Guest terminal {payload['operation']} failed: {result.get('message', result['error'])}")
         return result
     if action=='terminal':
         import re
@@ -594,6 +597,11 @@ def terminal_attach(request, handler):
                 refreshed=time.monotonic()
     finally:guest.close()
 
+def _describe(request):
+    if not isinstance(request, dict): return 'request'
+    return ' '.join(f'{key}={request[key]}' for key in ('canvasId', 'action', 'operation') if isinstance(request.get(key), (int, str)))
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(30)
@@ -619,7 +627,9 @@ class Handler(socketserver.StreamRequestHandler):
             result = execute(request, on_output=send_output) if isinstance(request,dict) and request.get('stream') is True else execute(request)
         except (ValueError, TypeError) as error:
             result = {'error':'RUNTIME_CONFIG_INVALID','message':str(error)[:240]}
-        except (OSError, subprocess.SubprocessError, Unavailable):
+        except (OSError, subprocess.SubprocessError, Unavailable) as error:
+            # The caller only learns that the runtime is unavailable: keep the reason in the journal.
+            print(f'runtime request failed: {_describe(locals().get("request"))}: {type(error).__name__}: {error}'[:600], file=sys.stderr, flush=True)
             result = {'error':'RUNTIME_UNAVAILABLE'}
         try:
             self.wfile.write(json.dumps(result, ensure_ascii=True).encode() + b'\n')

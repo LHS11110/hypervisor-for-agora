@@ -89,8 +89,13 @@ def suggest_username(nickname, owner_id, taken=()):
         suffix += 1
 
 
+# The guest's init execs the runner without PATH, and Python then searches only
+# /bin:/usr/bin: groupadd, useradd, usermod and chpasswd live in /usr/sbin.
+TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+
+
 def _run(*args, input_bytes=None):
-    return subprocess.run(args, input=input_bytes, check=True, capture_output=True)
+    return subprocess.run(args, input=input_bytes, check=True, capture_output=True, env=TOOL_ENV)
 
 
 def _load_registry():
