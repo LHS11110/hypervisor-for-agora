@@ -29,6 +29,10 @@ CATALOG = {
   'fields':{'release':select('대상 Java 버전',['17','21','25']),'heapMiB':select('최대 힙 메모리 (MiB)',['128','256','512']),'assertions':toggle('assert 활성화'),'preview':toggle('미리보기 기능'),'dependencies':{'label':'Maven 라이브러리','type':'dependencies'}}},
  'javascript': {'label':'JavaScript', 'engines':{'node20':engine('Node.js 20'),'node22':engine('Node.js 22'),'node24':engine('Node.js 24')},
   'defaults':{'engine':'node20','strict':False,'warnings':True},'fields':{'strict':toggle('엄격 모드'),'warnings':toggle('경고 표시')}},
+ 'lean4': {'label':'Lean 4', 'engines':{'lean4':engine('Lean 4.10 · 핵심 라이브러리 (Init·Std·Lean)','file')},
+  'defaults':{'engine':'lean4','entry':'auto','maxHeartbeats':'200000'},
+  'fields':{'entry':{**select('실행 대상',['auto','check','run']),'labels':{'auto':'자동 · main이 있으면 실행, 없으면 증명 검사','check':'증명·타입 검사만','run':'main 실행'}},
+   'maxHeartbeats':select('최대 heartbeat (증명 자동화 한도)',['200000','400000','1000000'])}},
  'bash': {'label':'Shell', 'engines':{'bash52':engine('Bash 5.2')},
   'defaults':{'engine':'bash52','errexit':False,'nounset':False,'pipefail':False},
   'fields':{'errexit':toggle('명령 실패 시 종료 (-e)'),'nounset':toggle('미정의 변수 사용 시 종료 (-u)'),'pipefail':toggle('파이프라인 실패 감지')}},
@@ -41,6 +45,7 @@ for language, entry in CATALOG.items():
 PYTHON = {'py311':'/opt/python/3.11/bin/python3.11','py312':'/usr/local/bin/python3.12','py313':'/opt/python/3.13/bin/python3.13','py314':'/opt/python/3.14/bin/python3.14','py315':'/opt/python/3.15/bin/python3.15'}
 NODE = {'node20':'/usr/bin/node','node22':'/opt/node/22/bin/node','node24':'/opt/node/24/bin/node'}
 JDK = {f'jdk{version}':f'/opt/jdk/{version}' for version in (17,21,25)}
+LEAN = '/opt/agora/proof/lean'
 
 
 def normalize(language, config=None):

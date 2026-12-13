@@ -124,7 +124,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','artifact_worker.py','lean_worker.py','runtime_options.py')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 

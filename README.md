@@ -92,7 +92,7 @@ Ubuntu OS 부팅과 SSH는 아직 검증하지 않았습니다.
 ## 캔버스별 NAT 코드 실행
 
 기존 단일 VM 서비스와 별도로 캔버스마다 독립된 Cloud Hypervisor VM을 생성합니다.
-게스트에는 Python, JavaScript(Node.js), Java, C, C++, 셸이 포함됩니다. VM마다 독립된
+게스트에는 Python, JavaScript(Node.js), Java, C, C++, 셸, Lean 4가 포함됩니다. VM마다 독립된
 네트워크 네임스페이스와 TAP를 구성하고 NAT로 공용 IPv4 아웃바운드를 허용합니다.
 새 인바운드 연결, 호스트·사설망·메타데이터·다른 VM 접근은 차단합니다. IPv6는
 비활성화하며 포트포워딩은 만들지 않습니다. 제어 요청은 기존 VSOCK을 사용합니다.
@@ -550,3 +550,14 @@ Proof. reflexivity. Qed.
 ```
 
 Proof cells also return a sandboxed two-column HTML report: real goal states on the left, checked cell source and compiler diagnostics on the right. Lean goals are queried from the installed Lean language server via `$/lean/plainGoal` at the start/end of up to 32 source lines (8 seconds maximum). Rocq goal transitions come from a bounded `rocq repl` replay of the same document. The report is collected after execution, not a live debugger, and an unavailable goal query is distinguished from proof-check failure. Goal/report text is HTML escaped and bounded; existing notebook HTML sandbox/CSP is unchanged. Narrow output views stack the panels vertically. A successful Lean/Rocq CLI check remains the authority for the saved proof source, independent of the optional goal query.
+
+### Lean 4 code objects
+
+Code objects can also use `lean4` (runtime catalog entry `lean4`, worker `runtime/guest/lean_worker.py`). Each run writes the object's source to a temporary `Main.lean` under `/workspace/.lean-cache` and runs the bundled `/opt/agora/proof/lean/bin/lean` as UID 1000 inside the same job cgroup and 15-second limit as other languages:
+
+- **Proof assistant**: without `main`, the file is checked. `#eval`/`#check`/`#print` output and errors (including unsolved goals) are printed, followed by a one-line verdict: passed, failed, or passed with `sorry` (an unfinished proof).
+- **Program**: a top-level `def main` runs with `lean --run`; standard input works as in other languages.
+- Options: `entry` (`auto` decides by the presence of `main`; `check` or `run` force it) and `maxHeartbeats` (200000/400000/1000000, passed as `-D maxHeartbeats=`).
+- Precompiled mode compiles `main` to a native program with `lean -c` and `leanc -O2` (`artifact_worker.py`), then runs only the built binary.
+
+Lean code objects run independently: definitions are not shared between objects. Use notebook cells for accumulated definitions. Only Lean's core libraries (Init, Std, Lean) are bundled; Mathlib is not. A check that imports `Lean` peaks around 0.5GB, which fits the smallest worker memory template (768MiB). The agent manifest now also ships `artifact_worker.py`, `lean_worker.py` and `runtime_options.py` to stopped guests. Guest test: `runtime/tests/lean_container.py`, run as UID 1000 in the guest image.

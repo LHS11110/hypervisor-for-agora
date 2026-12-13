@@ -9,7 +9,7 @@ spec.loader.exec_module(runner)
 
 class RequestValidationTests(unittest.TestCase):
     def test_supported_languages(self):
-        for language in ('python', 'javascript', 'bash', 'c', 'cpp', 'java'):
+        for language in ('python', 'javascript', 'bash', 'c', 'cpp', 'java', 'lean4'):
             self.assertEqual(runner.validate({'language': language, 'code': 'example'}), (language, 'example'))
 
     def test_stdin_is_optional_bounded_utf8_text(self):

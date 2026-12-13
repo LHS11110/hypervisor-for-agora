@@ -35,6 +35,9 @@ def commands(language,config,directory,code):
         jdk=options.JDK[config['engine']]+'/bin/'
         preview=['--enable-preview'] if config['preview'] else []
         return directory/(name+'.java'),[jdk+'javac','-J-Xmx256m',*preview,'--release',config['release'],'-cp',cp,'-d',d,d+'/'+name+'.java'],[jdk+'java','-Xmx'+config['heapMiB']+'m','-XX:+UseSerialGC',*preview,*(['-ea'] if config['assertions'] else []),'-cp',cp,main]
+    if language=='lean4':
+        # lean -c, then leanc: a native program (lean_worker.py --build).
+        return directory/'Main.lean',['/usr/local/bin/python3.12','-u','/usr/local/lib/lean_worker.py','--build',d,json.dumps(config)],[d+'/program']
     source=directory/'source.sh'
     flags=(['-e'] if config['errexit'] else [])+(['-u'] if config['nounset'] else [])+(['-o','pipefail'] if config['pipefail'] else [])
     return source,['/bin/bash','--noprofile','--norc','-n',str(source)],['/bin/bash','--noprofile','--norc',*flags,str(source)]
