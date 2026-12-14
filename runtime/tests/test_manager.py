@@ -10,6 +10,33 @@ spec.loader.exec_module(manager)
 
 
 class ManagerTests(unittest.TestCase):
+    def test_container_requests_route_to_the_guest_container_service(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=Path(root)
+            with patch.object(manager,'STATE',state),patch.object(manager,'CANVASES',state/'canvases'):
+                (state/'canvases'/'7').mkdir(parents=True)
+                status={'canvasId':7,'action':'container','request':{'operation':'status','containers':['a'],'images':[]}}
+                with patch.object(manager,'running',return_value=False),patch.object(manager,'prepare') as prepare,patch.object(manager,'exchange') as exchange:
+                    # A stopped VM already ended its containers: reading them must not boot it.
+                    self.assertEqual(manager.execute(status),{'vm':'stopped','containers':{},'images':{}})
+                    self.assertTrue(manager.execute({**status,'request':{'operation':'stop','container':'a'}})['stopped'])
+                    # Network edits wait for the next container start instead of booting the VM.
+                    self.assertEqual(manager.execute({**status,'request':{'operation':'network_apply','topology':{},'basis':3}}),{'vm':'stopped','applied':False})
+                    self.assertEqual(manager.execute({**status,'request':{'operation':'network_status','object':'sw'}})['present'],False)
+                    self.assertEqual(manager.execute({**status,'request':{**status['request'],'network':True}})['network'],{})
+                    prepare.assert_not_called();exchange.assert_not_called()
+                    prepare.return_value=state/'canvases'/'7'/'vsock';exchange.return_value={'container':'a'}
+                    start={**status,'request':{'operation':'start','container':'a','image':{'source':'registry','reference':'alpine'}}}
+                    self.assertEqual(manager.execute(start),{'container':'a','vm':'running'})
+                    prepare.assert_called_once_with(7);self.assertEqual(exchange.call_args.kwargs['port'],5004)
+                with patch.object(manager,'running',return_value=True),patch.object(manager,'agent_version',return_value='new'),patch.object(manager,'exchange') as exchange:
+                    (state/'canvases'/'7'/'agent-version').write_text('old')
+                    self.assertEqual(manager.execute(status),{'error':'CONTAINER_AGENT_UPGRADE_REQUIRED'});exchange.assert_not_called()
+                    (state/'canvases'/'7'/'agent-version').write_text('new');exchange.return_value={'containers':{},'images':{}}
+                    self.assertEqual(manager.execute(status)['vm'],'running')
+                for bad in ({'operation':'privileged'},[],{'operation':'status','data':'x'*200001}):
+                    with self.assertRaises(ValueError):manager.execute({**status,'request':bad})
+
     def test_rejects_invalid_canvas_and_language_before_starting_a_vm(self):
         for request in ({'canvasId': -1, 'language': 'python', 'code': ''},
                         {'canvasId': 1, 'language': 'ruby', 'code': ''},

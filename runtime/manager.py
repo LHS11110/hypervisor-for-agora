@@ -124,7 +124,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','artifact_worker.py','lean_worker.py','runtime_options.py')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','runtime_options.py')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 
@@ -169,8 +169,8 @@ def prepare(canvas_id):
     return directory / 'vsock'
 
 
-def exchange(path, request, response_timeout=23, on_output=None, port=5000):
-    deadline = time.monotonic() + 25
+def exchange(path, request, response_timeout=23, on_output=None, port=5000, ready_timeout=25):
+    deadline = time.monotonic() + ready_timeout
     while True:
         sent = False
         try:
@@ -334,6 +334,142 @@ def _terminal_guest_path(canvas_id, operation, lock, defer_upgrade=False):
         return prepare(canvas_id)
 
 
+CONTAINER_OPERATIONS={'status','image_prepare','image_remove','start','stop','remove','logs','exec','network_apply','network_status'}
+# Reading containers of a stopped VM must not boot it: the stop ended them all.
+# A drawing edit or a look at a stopped VM never boots it: the next container start applies the network.
+CONTAINER_PASSIVE={'status','logs','stop','network_apply','network_status'}
+
+
+def _cgroup_values(path):
+    """cpu, memory and io counters of a systemd unit's cgroup (cumulative; the browser derives rates)."""
+    values={}
+    for line in (path/'cpu.stat').read_text().splitlines():
+        key,_,value=line.partition(' ')
+        if key in ('usage_usec','user_usec','system_usec','nr_periods','nr_throttled','throttled_usec'):values[key]=int(value)
+    for name in ('memory.current','memory.peak','memory.max','memory.swap.current','pids.current'):
+        try:
+            text=(path/name).read_text().strip()
+            values[name]=int(text) if text.isdigit() else None
+        except OSError:pass
+    io={'rbytes':0,'wbytes':0,'rios':0,'wios':0}
+    try:
+        for line in (path/'io.stat').read_text().splitlines():
+            for part in line.split()[1:]:
+                key,_,value=part.partition('=')
+                if key in io and value.isdigit():io[key]+=int(value)
+    except OSError:pass
+    values.update(io)
+    return values
+
+
+def _vmm_counters(socket_path):
+    """Device counters from Cloud Hypervisor's API: disk and virtio-net bytes and operations."""
+    conn=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    conn.settimeout(2)
+    try:
+        conn.connect(str(socket_path))
+        conn.sendall(b'GET /api/v1/vm.counters HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n')
+        data=bytearray()
+        while len(data)<262144:
+            part=conn.recv(65536)
+            if not part:break
+            data.extend(part)
+    finally:conn.close()
+    head,_,body=bytes(data).partition(b'\r\n\r\n')
+    if not head.startswith(b'HTTP/1.1 200'):return {}
+    if b'transfer-encoding: chunked' in head.lower():
+        decoded=bytearray()
+        while body:
+            size,_,rest=body.partition(b'\r\n')
+            length=int(size.split(b';')[0] or b'0',16)
+            if not length:break
+            decoded.extend(rest[:length]);body=rest[length+2:]
+        body=bytes(decoded)
+    counters=json.loads(body or b'{}')
+    devices={}
+    for name,entry in counters.items() if isinstance(counters,dict) else ():
+        if not isinstance(entry,dict):continue
+        numbers={key:value for key,value in entry.items() if isinstance(value,int) and key in ('read_bytes','write_bytes','read_ops','write_ops','rx_bytes','tx_bytes','rx_frames','tx_frames')}
+        if numbers:devices[str(name)[:64]]=numbers
+    return devices
+
+
+def host_metrics(canvas_id, unit_running):
+    """What the host sees of a canvas VM: its limits, disk image and, while it runs, its cgroup and devices."""
+    directory=CANVASES/str(canvas_id)
+    current=settings(canvas_id)
+    template=options.resource_template(current['resourceTemplate'])
+    result={'sampledAt':int(time.time()*1000),'template':{'key':current['resourceTemplate'],**{key:template[key] for key in ('label','vcpus','memoryMiB','workerMemoryMiB','pids')}},
+            'diskGiB':current['diskGiB']}
+    disk=directory/'guest.raw'
+    if disk.exists():
+        stat=disk.stat();result['image']={'size':stat.st_size,'allocated':stat.st_blocks*512}
+    if not unit_running:return result
+    unit=f'agora-runtime@{canvas_id}.service'
+    try:
+        shown=subprocess.run(['systemctl','show','-p','ControlGroup','-p','ActiveEnterTimestampMonotonic','--value',unit],capture_output=True,text=True,timeout=5).stdout.split('\n')
+        group=Path('/sys/fs/cgroup')/shown[0].strip().lstrip('/')
+        if shown[0].strip() and group.is_dir():result['cgroup']=_cgroup_values(group)
+        if len(shown)>1 and shown[1].strip().isdigit() and int(shown[1]):
+            result['runningSeconds']=round(time.monotonic()-int(shown[1])/1e6)
+    except (OSError,subprocess.SubprocessError,ValueError):pass
+    try:result['devices']=_vmm_counters(directory/'api.sock')
+    except (OSError,ValueError):result['devices']={}
+    return result
+
+
+def metrics_request(canvas_id, payload):
+    """Live resource use of a canvas VM. Never boots the VM and never counts as activity."""
+    if not isinstance(payload,dict) or set(payload)-{'since','detail'}:raise ValueError('Invalid metrics request')
+    since,detail=payload.get('since'),payload.get('detail',True)
+    if since is not None and (type(since) is not int or since<0):raise ValueError('Invalid metrics request')
+    if type(detail) is not bool:raise ValueError('Invalid metrics request')
+    unit_running=running(f'agora-runtime@{canvas_id}.service')
+    result={'vm':'running' if unit_running else 'stopped','host':host_metrics(canvas_id,unit_running)}
+    if not unit_running:return result
+    directory=CANVASES/str(canvas_id)
+    version=agent_version();marker=directory/'agent-version'
+    if not version or not marker.exists() or marker.read_text()!=version:
+        result['guestError']='METRICS_AGENT_UPGRADE_REQUIRED';return result
+    request={'operation':'metrics','detail':detail,**({'since':since} if since is not None else {})}
+    try:
+        guest=exchange(directory/'vsock',request,response_timeout=10,port=5005,ready_timeout=3)
+    except Unavailable:
+        result['guestError']='METRICS_GUEST_UNAVAILABLE';return result
+    if not isinstance(guest,dict) or 'error' in guest:
+        result['guestError']=str(guest.get('error') if isinstance(guest,dict) else 'METRICS_GUEST_UNAVAILABLE')[:64]
+    else:result['guest']=guest
+    return result
+
+
+def container_request(canvas_id, payload):
+    if not isinstance(payload,dict) or payload.get('operation') not in CONTAINER_OPERATIONS or len(json.dumps(payload).encode())>200000:
+        raise ValueError('Invalid container request')
+    with guard:container_lock=locks.setdefault(canvas_id,threading.Lock())
+    directory=CANVASES/str(canvas_id)
+    if running(f'agora-runtime@{canvas_id}.service'):
+        version=agent_version();marker=directory/'agent-version'
+        if not version or not marker.exists() or marker.read_text()!=version:
+            return {'error':'CONTAINER_AGENT_UPGRADE_REQUIRED'}
+        path=directory/'vsock'
+    elif payload['operation'] in CONTAINER_PASSIVE:
+        operation=payload['operation']
+        if operation=='status':return {'vm':'stopped','containers':{},'images':{},**({'network':{}} if payload.get('network') else {})}
+        if operation=='network_apply':return {'vm':'stopped','applied':False}
+        if operation=='network_status':return {'vm':'stopped','object':payload.get('object'),'present':False}
+        return {'vm':'stopped','output':'','stopped':True}
+    else:
+        with container_lock:
+            if (STATE/'deleted'/str(canvas_id)).exists():raise ValueError('Deleted canvas')
+            path=prepare(canvas_id)
+    with guard:
+        if (STATE/'deleted'/str(canvas_id)).exists():raise Unavailable('Deleted runtime')
+        last_used[canvas_id]=time.monotonic()
+    result=exchange(path,payload,response_timeout=40,port=5004)
+    if isinstance(result,dict) and 'error' not in result:result['vm']='running'
+    return result
+
+
 def execute(request, on_output=None):
     if not isinstance(request,dict): raise ValueError('Invalid request')
     canvas_id=request.get('canvasId')
@@ -341,7 +477,7 @@ def execute(request, on_output=None):
     stream=request.get('stream',False)
     if type(stream) is not bool: raise ValueError('Invalid stream flag')
     action=request.get('action','execute')
-    shapes={'workspace':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
+    shapes={'workspace':{'canvasId','action','request'},'container':{'canvasId','action','request'},'metrics':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
             'resources_set':{'canvasId','action','template','revision'},
             'disk_set':{'canvasId','action','sizeGiB','revision'},
             'settings_get':{'canvasId','action'},'settings_set':{'canvasId','action','language','config','revision'}}
@@ -383,6 +519,9 @@ def execute(request, on_output=None):
                 path=prepare(canvas_id)
         with guard:last_used[canvas_id]=time.monotonic()
         return exchange(path,request['request'],response_timeout=15,port=5003)
+    if action=='metrics':return metrics_request(canvas_id,request['request'])
+    if action=='container':
+        return container_request(canvas_id,request['request'])
     if action=='terminal_account':
         if type(request['owner']) is not int or request['owner']<=0:
             raise ValueError('Invalid account owner')

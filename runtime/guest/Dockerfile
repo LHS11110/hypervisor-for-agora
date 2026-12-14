@@ -44,8 +44,18 @@ COPY --from=jdk25 /opt/java/openjdk /opt/jdk/25
 COPY --from=jdk17 /tmp/java-worker /opt/agora/java
 COPY --from=native-builder /tmp/agora-native-worker /usr/local/bin/agora-native-worker
 COPY --from=native-builder /tmp/agora-native-worker-21 /usr/local/bin/agora-native-worker-21
-COPY workspace.py workspace-crdt.cjs package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py accounts.py artifact_worker.py lean_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
+COPY workspace.py workspace-crdt.cjs containers.py fabric.py metrics.py package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py accounts.py artifact_worker.py lean_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
 RUN mv /usr/local/lib/runner.py /usr/local/lib/agora-runner.py
+# Canvas container objects: Podman (Docker-compatible) inside this VM only. Builds and
+# containers use automatic user namespaces from the `containers` subordinate range.
+RUN apt-get update && apt-get install -y --no-install-recommends podman crun conmon catatonit nftables \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf 'containers:1000000:1000000000\n' > /etc/subuid \
+    && printf 'containers:1000000:1000000000\n' > /etc/subgid \
+    && mkdir -p /etc/containers/registries.conf.d \
+    && printf '[containers]\nnetns = "host"\ndefault_sysctls = []\nlog_driver = "k8s-file"\nlog_size_max = 1048576\npids_limit = 256\n\n[engine]\ncgroup_manager = "cgroupfs"\nevents_logger = "file"\nruntime = "crun"\n' > /etc/containers/containers.conf \
+    && printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/50-agora.conf \
+    && mkdir -p /var/lib/containers /var/lib/agora-containers && chmod 700 /var/lib/containers /var/lib/agora-containers
 COPY init /usr/local/sbin/agora-init
 RUN chmod 0755 /usr/local/sbin/agora-init && chmod 0644 /usr/local/lib/*worker* /usr/local/lib/agora-runner.py
 

@@ -22,13 +22,30 @@ docker build -t agora-runtime-guest:local "$ROOT/runtime/guest"
 container=$(docker create agora-runtime-guest:local)
 mkdir "$TEMP/root"
 docker export "$container" | tar -xf - -C "$TEMP/root"
-for name in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+for name in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport overlay; do
   module=$(modinfo -n "$name")
   case "$module" in
     *.zst) zstd -dq "$module" -o "$TEMP/root/runtime-modules/$name.ko" ;;
     *.ko) cp -- "$module" "$TEMP/root/runtime-modules/$name.ko" ;;
     *) echo "Unexpected module format: $name" >&2; exit 1 ;;
   esac
+done
+# Container networking (switches, routers, load balancers, ACLs) loads these in this order.
+NET="$TEMP/root/runtime-modules/net"
+mkdir -p "$NET"
+: > "$NET/order"
+for name in veth bridge nf_tables nft_ct nft_nat nft_masq nft_chain_nat nft_numgen nft_hash; do
+  while read -r kind path _; do
+    [[ $kind == insmod ]] || continue
+    base=${path##*/}; base=${base%.zst}
+    [[ ! -e "$NET/$base" ]] || continue
+    case "$path" in
+      *.zst) zstd -dq "$path" -o "$NET/$base" ;;
+      *.ko) cp -- "$path" "$NET/$base" ;;
+      *) echo "Unexpected module format: $path" >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$base" >> "$NET/order"
+  done < <(modprobe --show-depends "$name")
 done
 truncate -s 6G "$TEMP/base.raw"
 mkfs.ext4 -q -F -d "$TEMP/root" "$TEMP/base.raw"
