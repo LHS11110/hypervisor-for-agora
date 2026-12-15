@@ -28,10 +28,16 @@ MAX_VM_MEMORY_MIB = 8192
 MAX_VM_CPUS = 8
 MAX_DISKS = 32
 DISK_RESERVE = 8 * 1024**3
-IDLE_SECONDS = 900
+IDLE_SECONDS = 30 * 60
+# How often a VM is asked whether containers run in it, and how many missed answers in a row
+# still count as the last one (a busy guest can be slow to answer).
+CONTAINER_CHECK_SECONDS = 120
+CONTAINER_CHECK_MISSES = 5
 guard = threading.Lock()
 locks = {}
 last_used = {}
+ide_leases = {}
+container_use = {}
 slots = threading.BoundedSemaphore(16)
 terminal_slots = threading.BoundedSemaphore(32)
 request_slot = threading.local()
@@ -83,7 +89,7 @@ def configure_launch(canvas_id, key):
 def save_settings(canvas_id,current):
     directory=STATE/'settings';directory.mkdir(mode=0o700,exist_ok=True)
     temporary=directory/f'{canvas_id}.next'
-    temporary.write_text(json.dumps({key:current[key] for key in ('revision','languages','resourceTemplate','diskGiB')}))
+    temporary.write_text(json.dumps({key:current[key] for key in ('revision','languages','resourceTemplate','diskGiB','lifetime')}))
     temporary.chmod(0o600)
     with temporary.open('r+b') as stream: os.fsync(stream.fileno())
     temporary.replace(directory/f'{canvas_id}.json')
@@ -218,7 +224,8 @@ def settings(canvas_id):
             'resourceTemplate':key,'resourceTemplates':options.RESOURCE_TEMPLATES,
             'diskGiB':max(options.disk_size(stored.get('diskGiB',options.DEFAULT_DISK_GIB)),
                           ((CANVASES/str(canvas_id)/'guest.raw').stat().st_size//1024**3 if (CANVASES/str(canvas_id)/'guest.raw').exists() else 0)),
-            'diskSizesGiB':options.DISK_SIZES_GIB}
+            'diskSizesGiB':options.DISK_SIZES_GIB,
+            'lifetime':options.stored_lifetime(stored.get('lifetime')),'idleMinuteChoices':options.IDLE_MINUTES}
 
 
 def fsync_directory(path):
@@ -226,6 +233,51 @@ def fsync_directory(path):
     descriptor=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
     try:os.fsync(descriptor)
     finally:os.close(descriptor)
+
+
+def lifetime(canvas_id):
+    try:return settings(canvas_id)['lifetime']
+    except (OSError,ValueError,KeyError):return dict(options.DEFAULT_LIFETIME)
+
+
+def stops_at(canvas_id, policy, now):
+    """When (monotonic) an unused VM may be stopped. Call with `guard` held."""
+    if policy['mode']=='always':return float('inf')
+    deadline=max(last_used.get(canvas_id,0),ide_leases.get(canvas_id,(0,))[0])+policy['idleMinutes']*60
+    if policy['mode']=='until':deadline=max(deadline,now+policy['until']/1000-time.time())
+    return deadline
+
+
+def container_activity(canvas_id):
+    """Containers running or starting in a VM, or None when it does not answer."""
+    directory=CANVASES/str(canvas_id)
+    try:
+        version=agent_version();marker=directory/'agent-version'
+        # An agent from before this question existed cannot answer it until its VM restarts.
+        if not version or not marker.exists() or marker.read_text()!=version:return 0
+        found=exchange(directory/'vsock',{'operation':'activity'},response_timeout=10,port=5004,ready_timeout=3)
+    except (OSError,ValueError,Unavailable):return None
+    if not isinstance(found,dict) or any(type(found.get(key)) is not int for key in ('running','jobs')):return None
+    return found['running']+found['jobs']
+
+
+def count_containers(now):
+    """Running containers are use: they restart the idle time of their VM, whoever is watching."""
+    with guard:
+        due=[canvas for canvas in last_used if now-container_use.get(canvas,(float('-inf'),))[0]>=CONTAINER_CHECK_SECONDS]
+    for canvas in due:
+        if not lifetime(canvas)['keepContainers']:
+            with guard:container_use.pop(canvas,None)
+            continue
+        _,before,misses=container_use.get(canvas,(now,0,0))
+        # Not under `guard`: a guest that hangs must not hold up every other canvas.
+        found=container_activity(canvas)
+        misses=misses+1 if found is None else 0
+        if found is None:found=before if misses<=CONTAINER_CHECK_MISSES else 0
+        with guard:
+            if canvas not in last_used:continue
+            container_use[canvas]=(now,found,misses)
+            if found:last_used[canvas]=max(last_used[canvas],now)
 
 
 def rollback_backups():
@@ -258,6 +310,8 @@ def delete_runtime(canvas_id):
     command('systemctl','revert',unit)
     fsync_directory(CANVASES)
     last_used.pop(canvas_id,None)
+    ide_leases.pop(canvas_id,None)
+    container_use.pop(canvas_id,None)
     # Tombstone fences delayed holders of the old lock before it is reclaimed.
     locks.pop(canvas_id,None)
     return {'deleted':True}
@@ -334,10 +388,10 @@ def _terminal_guest_path(canvas_id, operation, lock, defer_upgrade=False):
         return prepare(canvas_id)
 
 
-CONTAINER_OPERATIONS={'status','image_prepare','image_remove','start','stop','remove','logs','exec','network_apply','network_status'}
+CONTAINER_OPERATIONS={'status','image_prepare','image_remove','start','stop','remove','logs','exec','network_apply','network_status','prune'}
 # Reading containers of a stopped VM must not boot it: the stop ended them all.
 # A drawing edit or a look at a stopped VM never boots it: the next container start applies the network.
-CONTAINER_PASSIVE={'status','logs','stop','network_apply','network_status'}
+CONTAINER_PASSIVE={'status','logs','stop','network_apply','network_status','prune'}
 
 
 def _cgroup_values(path):
@@ -426,6 +480,15 @@ def metrics_request(canvas_id, payload):
     if type(detail) is not bool:raise ValueError('Invalid metrics request')
     unit_running=running(f'agora-runtime@{canvas_id}.service')
     result={'vm':'running' if unit_running else 'stopped','host':host_metrics(canvas_id,unit_running)}
+    with guard:
+        deadline, opened, staged = ide_leases.get(canvas_id, (0, False, False))
+        now = time.monotonic()
+        policy = lifetime(canvas_id)
+        ends = stops_at(canvas_id, policy, now)
+        # `remainingSeconds` is None for a VM that is never stopped for being idle.
+        result['lifecycle'] = {'idleTimeoutSeconds': policy['idleMinutes'] * 60, 'ideOpen': opened and deadline > now,
+            'staged': staged and deadline > now, 'remainingSeconds': 0 if not unit_running else None if ends == float('inf') else max(0, int(ends - now)),
+            'policy': policy, 'containers': container_use.get(canvas_id, (0, 0, 0))[1] if unit_running and policy['keepContainers'] else 0}
     if not unit_running:return result
     directory=CANVASES/str(canvas_id)
     version=agent_version();marker=directory/'agent-version'
@@ -455,6 +518,7 @@ def container_request(canvas_id, payload):
     elif payload['operation'] in CONTAINER_PASSIVE:
         operation=payload['operation']
         if operation=='status':return {'vm':'stopped','containers':{},'images':{},**({'network':{}} if payload.get('network') else {})}
+        if operation=='prune':return {'vm':'stopped','stopped':[]}
         if operation=='network_apply':return {'vm':'stopped','applied':False}
         if operation=='network_status':return {'vm':'stopped','object':payload.get('object'),'present':False}
         return {'vm':'stopped','output':'','stopped':True}
@@ -464,7 +528,8 @@ def container_request(canvas_id, payload):
             path=prepare(canvas_id)
     with guard:
         if (STATE/'deleted'/str(canvas_id)).exists():raise Unavailable('Deleted runtime')
-        last_used[canvas_id]=time.monotonic()
+        if payload['operation'] not in CONTAINER_PASSIVE:
+            last_used[canvas_id]=time.monotonic()
     result=exchange(path,payload,response_timeout=40,port=5004)
     if isinstance(result,dict) and 'error' not in result:result['vm']='running'
     return result
@@ -477,9 +542,10 @@ def execute(request, on_output=None):
     stream=request.get('stream',False)
     if type(stream) is not bool: raise ValueError('Invalid stream flag')
     action=request.get('action','execute')
-    shapes={'workspace':{'canvasId','action','request'},'container':{'canvasId','action','request'},'metrics':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
+    shapes={'ide_lease':{'canvasId','action','open','staged'},'workspace':{'canvasId','action','request'},'container':{'canvasId','action','request'},'metrics':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
             'resources_set':{'canvasId','action','template','revision'},
             'disk_set':{'canvasId','action','sizeGiB','revision'},
+            'lifetime_set':{'canvasId','action','lifetime','revision'},
             'settings_get':{'canvasId','action'},'settings_set':{'canvasId','action','language','config','revision'}}
     optional = {'stdin', 'stream'} if action == 'execute' else ({'isAdmin', 'nickname', 'account'} if action in ('terminal', 'terminal_account') else set())
     if action not in shapes or set(request) - optional != shapes[action]: raise ValueError('Invalid request')
@@ -500,8 +566,26 @@ def execute(request, on_output=None):
     if action=='disk_set':
         options.disk_size(request['sizeGiB'])
         if type(request['revision']) is not int or request['revision']<0: raise ValueError('Invalid revision')
+    if action=='lifetime_set':
+        wanted=options.lifetime(request['lifetime'],time.time()*1000)
+        if type(request['revision']) is not int or request['revision']<0: raise ValueError('Invalid revision')
     if action!='delete' and (STATE/'deleted'/str(canvas_id)).exists(): raise ValueError('삭제된 캔버스의 실행 환경입니다.')
     if action=='settings_get': return settings(canvas_id)
+    if action=='ide_lease':
+        if any(type(request[k]) is not bool for k in ('open','staged')) or not (request['open'] or request['staged']):
+            raise ValueError('Invalid IDE lease')
+        with guard:
+            lease_lock = locks.setdefault(canvas_id, threading.Lock())
+        with lease_lock:
+            if (STATE/'deleted'/str(canvas_id)).exists():
+                raise Unavailable('Deleted runtime')
+            if not running(f'agora-runtime@{canvas_id}.service'):
+                prepare(canvas_id)
+            with guard:
+                # Cover the broker's 30-second renewal interval, even if the browser is suspended.
+                last_used[canvas_id] = max(last_used.get(canvas_id, 0), time.monotonic() + 30)
+                ide_leases[canvas_id] = (time.monotonic() + 30, request['open'], request['staged'])
+        return {'vm': 'running'}
     if action=='workspace':
         # The guest file service has its own listener, so running kernels do not block editing.
         if not isinstance(request['request'],dict) or len(json.dumps(request['request']).encode())>700000:
@@ -592,6 +676,17 @@ def execute(request, on_output=None):
                 current['diskGiB']=request['sizeGiB'];current['revision']+=1
                 save_settings(canvas_id,current);last_used.pop(canvas_id,None)
                 return current
+        if action=='lifetime_set':
+            # Neither stops nor starts the VM: only when an unused one is stopped changes.
+            with guard:
+                current=settings(canvas_id)
+                if current['revision']!=request['revision']: raise ValueError('다른 사용자가 실행 환경을 변경했습니다. 다시 불러온 뒤 적용하세요.')
+                if current['lifetime']==wanted: return current
+                current['lifetime']=wanted;current['revision']+=1
+                save_settings(canvas_id,current)
+                # Look at its containers again soon under the new rule.
+                container_use.pop(canvas_id,None)
+                return current
         if action=='resources_set':
             with guard:
                 current=settings(canvas_id)
@@ -647,9 +742,11 @@ def execute(request, on_output=None):
 def reap():
     while True:
         time.sleep(30)
+        now = time.monotonic()
+        count_containers(now)
         with guard:
-            expired = [canvas for canvas, last in last_used.items()
-                       if time.monotonic() - last >= IDLE_SECONDS]
+            # Re-read under `guard`: whoever started something meanwhile keeps the VM.
+            expired = [canvas for canvas in last_used if stops_at(canvas, lifetime(canvas), now) <= now]
             for canvas in expired:
                 lock = locks[canvas]
                 if not lock.acquire(blocking=False):
@@ -657,6 +754,8 @@ def reap():
                 try:
                     command('systemctl', 'stop', f'agora-runtime@{canvas}.service')
                     del last_used[canvas]
+                    ide_leases.pop(canvas, None)
+                    container_use.pop(canvas, None)
                 except (OSError, subprocess.SubprocessError):
                     pass
                 finally:

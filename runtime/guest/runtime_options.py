@@ -101,6 +101,27 @@ def resource_template(key):
 DISK_SIZES_GIB = [6,12,24]
 DEFAULT_DISK_GIB = 6
 
+# How long a VM nobody uses stays on. `idle`: `idleMinutes` after the last use. `until`: at
+# least to a time (epoch ms), then as `idle`. `always`: until someone changes it.
+# `keepContainers`: running containers count as use.
+IDLE_MINUTES = [10,30,60,180,360,720,1440]
+DEFAULT_LIFETIME = {'mode':'idle','idleMinutes':30,'until':None,'keepContainers':True}
+MAX_UNTIL_MS = 30 * 24 * 3600 * 1000
+
+def lifetime(value, now_ms=None):
+ if not isinstance(value,dict) or set(value)!=set(DEFAULT_LIFETIME) or value['mode'] not in ('idle','until','always') or type(value['idleMinutes']) is not int or value['idleMinutes'] not in IDLE_MINUTES or type(value['keepContainers']) is not bool:
+  raise ValueError('VM 유지 시간 설정을 확인하세요.')
+ until=value['until']
+ if value['mode']!='until':
+  if until is not None:raise ValueError('VM 유지 시간 설정을 확인하세요.')
+ elif type(until) is not int or until<=0:raise ValueError('VM을 언제까지 유지할지 지정하세요.')
+ elif now_ms is not None and not now_ms<until<=now_ms+MAX_UNTIL_MS:raise ValueError('VM 유지 시각은 지금부터 30일 이내여야 합니다.')
+ return {key:value[key] for key in DEFAULT_LIFETIME}
+
+def stored_lifetime(value):
+ try:return lifetime(value)
+ except ValueError:return dict(DEFAULT_LIFETIME)
+
 def disk_size(value):
  if type(value) is not int or value not in DISK_SIZES_GIB: raise ValueError('지원하지 않는 VM 디스크 용량입니다.')
  return value

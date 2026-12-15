@@ -1,5 +1,6 @@
-import importlib.util,json,subprocess,time,unittest
+import importlib.util,json,subprocess,sys,threading,time,unittest
 from pathlib import Path
+GUEST=Path(__file__).resolve().parents[1]/'guest'
 spec=importlib.util.spec_from_file_location('agora_containers',Path(__file__).resolve().parents[1]/'guest/containers.py')
 containers=importlib.util.module_from_spec(spec);spec.loader.exec_module(containers)
 
@@ -42,6 +43,7 @@ class FakeFabric:
   self.attached_ids={link['node'] for link in topo['links']};return {'hash':'h','applied':True}
  def attached(self,identifier):return identifier in self.attached_ids
  def netns_path(self,identifier):return '/run/netns/agc-'+identifier
+ def ready(self,identifier):return True
  def hosts_path(self,identifier):return Path('/var/lib/agora-containers/hosts')/identifier
  def summary(self):return {'hash':'h','switches':{}}
  def details(self,identifier):return {'object':identifier,'present':True}
@@ -117,6 +119,12 @@ class ServiceTests(unittest.TestCase):
   self.assertEqual(state['containers']['box']['status'],'missing');self.assertEqual(state['containers']['box']['job']['status'],'error')
   self.assertEqual(state['images']['missing/image'],{'status':'missing','reference':'docker.io/missing/image:latest'})
   self.assertNotIn('create',[c[0] for c in service.calls])
+ def test_activity_counts_live_containers_and_unfinished_jobs(self):
+  service=FakeService();service.boxes={key:{'state':state,'config':'','image':'x'} for key,state in (('a','running'),('b','exited'),('c','paused'))}
+  self.assertEqual(service.handle({'operation':'activity'}),{'running':2,'jobs':0})
+  service.jobs[('image','x')]=containers.Job('image','x')
+  self.assertEqual(service.handle({'operation':'activity'})['jobs'],1)
+  with self.assertRaises(ValueError):service.handle({'operation':'activity','containers':[]})
  def test_status_exec_logs_and_removal(self):
   service=FakeService();service.present['docker.io/library/alpine:latest']='sha256:a'
   with self.assertRaises(ValueError):service.handle({'operation':'exec','container':'box','command':'id'})
@@ -136,6 +144,87 @@ class ServiceTests(unittest.TestCase):
   def busy(*args,timeout=30):return done(args,1,stderr='Error: image used by abc: image is in use by a container') if args[0]=='rmi' else original(*args,timeout=timeout)
   service.run=busy
   self.assertIn('컨테이너',service.respond({'operation':'image_remove','image':{'source':'registry','reference':'alpine'}})['message'])
+
+
+class LifecycleTests(unittest.TestCase):
+ """Jobs that overlap: what was asked last is what the container ends up as."""
+ IMAGE={'source':'registry','reference':'alpine'};REF='docker.io/library/alpine:latest'
+ def start(self,service,key='box'):return service.handle({'operation':'start','container':key,'image':self.IMAGE})
+ def slow(self,service,at):
+  """The engine call `at` waits for `go`; `there` says that it was reached."""
+  there,go,original=threading.Event(),threading.Event(),service.run
+  def run(*args,timeout=30):
+   if args[0]==at and not go.is_set():there.set();go.wait(5)
+   return original(*args,timeout=timeout)
+  service.run=run;return there,go
+ def test_a_stop_during_a_start_wins(self):
+  for operation in ('stop','remove'):
+   for at in ('create','start'):
+    service=FakeService();service.present[self.REF]='sha256:a';there,go=self.slow(service,at)
+    self.start(service);self.assertTrue(there.wait(5))
+    threading.Timer(.1,go.set).start()
+    service.handle({'operation':operation,'container':'box'})
+    self.assertNotEqual(service.boxes.get('box',{}).get('state'),'running',(operation,at))
+    if operation=='remove':self.assertNotIn('box',service.boxes)
+ def test_a_start_right_after_a_stop_is_not_lost(self):
+  service=FakeService();service.present[self.REF]='sha256:a';there,go=self.slow(service,'create')
+  self.start(service);self.assertTrue(there.wait(5));service._cancel('container','box')
+  threading.Timer(.1,go.set).start()
+  self.start(service);self.assertEqual(wait(service,'container','box').status,'done')
+  self.assertEqual(service.boxes['box']['state'],'running')
+ def test_a_waiting_job_can_be_cancelled(self):
+  service=FakeService();lock=service._image_lock(self.REF);lock.acquire()
+  self.start(service);time.sleep(.05);before=time.time()
+  service.handle({'operation':'stop','container':'box'});self.assertLess(time.time()-before,2)
+  self.assertNotIn('create',[c[0] for c in service.calls]);lock.release()
+ def test_a_stop_clears_an_old_failure(self):
+  service=FakeService();service.pull_code=1;self.start(service);self.assertEqual(wait(service,'container','box').status,'error')
+  service.handle({'operation':'stop','container':'box'})
+  self.assertEqual(service.handle({'operation':'status','containers':['box']})['containers']['box'],{'status':'missing'})
+ def test_an_image_object_shows_the_pull_of_a_container(self):
+  service=FakeService();there,go,original=threading.Event(),threading.Event(),service.stream
+  def stream(*args):there.set();go.wait(5);return original(*args)
+  service.stream=stream;self.start(service);self.assertTrue(there.wait(5))
+  self.assertEqual(service.handle({'operation':'status','images':['alpine']})['images']['alpine']['job']['status'],'pulling')
+  go.set();wait(service,'container','box')
+  self.assertNotIn('job',service.handle({'operation':'status','images':['alpine']})['images']['alpine'])
+ def test_one_bad_image_name_does_not_hide_the_rest(self):
+  service=FakeService();service.present[self.REF]='sha256:a'
+  images=service.handle({'operation':'status','images':['alpine','Bad Name']})['images']
+  self.assertEqual(images['alpine']['status'],'ready');self.assertEqual(images['Bad Name']['job']['status'],'error')
+ def test_prune_stops_only_the_named_containers(self):
+  service=FakeService();service.boxes={key:{'state':state,'config':'','image':'x'} for key,state in (('kept','running'),('gone','running'),('old','exited'))}
+  service.run=lambda *args,timeout=30,run=service.run:([service.boxes[a[len(containers.NAME_PREFIX):]].update(state='exited') for a in args[3:]],done(args))[1] if args[0]=='stop' else run(*args,timeout=timeout)
+  self.assertEqual(service.handle({'operation':'status','containers':['kept']})['unlisted'],['gone'])
+  self.assertEqual(service.handle({'operation':'prune','containers':['gone','old','never']}),{'stopped':['gone']})
+  self.assertNotIn('unlisted',service.handle({'operation':'status','containers':['kept']}))
+  self.assertEqual({k:b['state'] for k,b in service.boxes.items()},{'kept':'running','gone':'exited','old':'exited'})
+  for bad in (None,'kept',['../x'],['a']*(containers.MAX_IDS+1)):
+   self.assertEqual(service.respond({'operation':'prune','containers':bad})['error'],'CONTAINER_REQUEST_INVALID')
+
+class EngineTests(unittest.TestCase):
+ def create(self,command,entrypoint):
+  return FakeService().create_args('box','img','c',command,[],'host',entrypoint)
+ def test_commands_respect_the_image_entrypoint(self):
+  script=['docker-entrypoint.sh']
+  self.assertEqual(self.create('postgres -c "a b=1"',script)[-4:],['img','postgres','-c','a b=1'])
+  for shell in ('cd /x && run','echo $HOME','A=1 run','exec run'):self.assertEqual(self.create(shell,script)[-4:],['img','/bin/sh','-c',shell])
+  # A program as entrypoint would take the shell for its own arguments.
+  self.assertEqual(self.create('git --version',['git'])[-5:],['--entrypoint','/bin/sh','img','-c','git --version'])
+  self.assertEqual(self.create('run',[])[-4:],['img','/bin/sh','-c','run'])
+  self.assertEqual(self.create('',['git'])[-1],'img')
+ def test_errors_name_their_reason(self):
+  self.assertEqual(containers._reason('Error: denied\ntime="x" level=error msg="y"\n'),'Error: denied')
+  self.assertEqual(containers._reason('Error: write /x: no space left on device'),containers.DISK_FULL)
+ def test_a_nearly_full_disk_stops_a_pull_before_the_engine_breaks(self):
+  service=containers.ContainerService(engine='sleep',limits={'vcpus':1,'workerMemoryMiB':256,'pids':64})
+  original=containers.disk_low;self.addCleanup(setattr,containers,'disk_low',original)
+  containers.disk_low=lambda:True
+  with self.assertRaisesRegex(containers.JobFailed,'디스크'):service.stream(containers.Job('image','x'),['30'],60)
+ def test_tools_outside_bin_are_found_without_a_path(self):
+  code=f"import importlib.util as u;s=u.spec_from_file_location('c',{str(GUEST/'containers.py')!r});m=u.module_from_spec(s);s.loader.exec_module(m);import os;print(os.environ['PATH'])"
+  found=subprocess.run([sys.executable,'-c',code],env={},capture_output=True,text=True)
+  self.assertIn('/usr/sbin',found.stdout.split(':'),found.stderr)
 
 
 class NetworkServiceTests(unittest.TestCase):

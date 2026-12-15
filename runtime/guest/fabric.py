@@ -370,10 +370,12 @@ def _routing(topo, subnets, addresses, issues):
                     hops = table.get(neighbour)
                     if hops is None:
                         continue
-                    candidate = (hops + 1, str(addresses[(router_id, switch_id)]))
+                    # Of equally short ways the same router is taken in both directions: an
+                    # ACL that saw only half of a connection would drop it.
+                    candidate = (hops + 1, router_id, str(addresses[(router_id, switch_id)]))
                     if best is None or candidate < best:
                         best = candidate
-        return None if best is None else (best[1], best[0])
+        return None if best is None else (best[2], best[0])
 
     routes, defaults, reach = {}, {}, {}
     nat_switches = {}
@@ -618,7 +620,9 @@ def acl_chains(index, acl):
     """Two stateful chains (traffic into and out of the node through that port)."""
     chains = []
     for direction in ('in', 'out'):
-        lines = ['ct state established,related accept', 'ct state invalid drop']
+        # Replies pass. What the connection's opener sends is held against the rules every
+        # time, so a rule added later also ends connections that are already open.
+        lines = ['ct direction reply ct state established accept', 'ct state related accept', 'ct state invalid drop']
         for number, entry in enumerate(acl['rules']):
             if entry['direction'] not in (direction, 'both'):
                 continue
@@ -676,6 +680,11 @@ def root_ruleset(plan_):
             '}\n')
 
 
+def health_port(entry):
+    """The port whose backends are checked, if this balancer checks any."""
+    return next((port for port in entry['ports'] if port['protocol'] == 'tcp'), None) if entry['health'] else None
+
+
 # --- applying ---------------------------------------------------------------
 class Fabric:
     def __init__(self, work=WORK, runner=None):
@@ -684,6 +693,7 @@ class Fabric:
         self.hosts_dir = self.work / 'hosts'
         self.lock = threading.RLock()
         self.health = {}
+        self.rules = {}  # what nft was last given, per namespace
         self.state = self._load()
         self.runner = runner or self._run
         self.checker = None
@@ -758,8 +768,11 @@ class Fabric:
 
     # --- reconciliation --------------------------------------------------
     def namespaces(self):
+        """Our namespaces that exist. /run is on the VM's disk, so after a restart the files
+        of the previous boot are still there, without a namespace mounted on them."""
         try:
-            return {path.name for path in NETNS.iterdir() if path.name[:4] in PREFIX.values()}
+            directory = NETNS.stat().st_dev
+            return {path.name for path in NETNS.iterdir() if path.name[:4] in PREFIX.values() and path.stat().st_dev != directory}
         except OSError:
             return set()
 
@@ -771,6 +784,10 @@ class Fabric:
             settings += ['net/ipv4/ip_unprivileged_port_start=0', 'net/ipv4/ping_group_range=0 2147483647']
         script = '; '.join(f'[ -e /proc/sys/{key} ] && echo "{value}" > /proc/sys/{key}' for key, value in (setting.split('=', 1) for setting in settings))
         self.in_ns(name, 'sh', '-c', script + '; true')
+
+    def _in_use(self, name):
+        result = self.ip('netns', 'pids', name, check=False)
+        return not result.returncode and bool((result.stdout or '').strip())
 
     def _links(self, name):
         return {entry.get('ifname'): entry for entry in self.ip_json('-n', name, 'link', 'show')}
@@ -786,9 +803,20 @@ class Fabric:
         desired = plan_['namespaces']
         current = self.namespaces()
         for name in sorted(current - set(desired)):
+            self.rules.pop(name, None)
+            if name.startswith(PREFIX['container']) and self._in_use(name):
+                # A running container stays in its namespace: unplug it, so that it can be
+                # plugged in again without a restart.
+                for iface in self._links(name):
+                    if iface.startswith('n'):
+                        self.ip('-n', name, 'link', 'del', iface, check=False)
+                self.in_ns(name, 'nft', '-f', '-', stdin='table inet agora\ndelete table inet agora\n')
+                continue
             self.ip('netns', 'del', name, check=False)
         for name, info in sorted(desired.items()):
             if name not in current:
+                self.rules.pop(name, None)
+                (NETNS / name).unlink(missing_ok=True)
                 self.ip('netns', 'add', name)
             self._sysctl(name, info['kind'], info.get('forward', False))
             self.ip('-n', name, 'link', 'set', 'lo', 'up')
@@ -880,7 +908,12 @@ class Fabric:
 
     def _ruleset(self, name, info, plan_):
         text = ruleset(name, info, plan_, self.health.get(info['object']))
+        # Loading the same rules again would only reset their counters and the rotation.
+        if self.rules.get(name) == text:
+            return
+        self.rules.pop(name, None)
         self.in_ns(name, 'nft', '-f', '-', stdin='table inet agora\ndelete table inet agora\n' + text)
+        self.rules[name] = text
 
     def hosts_path(self, container_id):
         return self.hosts_dir / short(container_id)
@@ -911,7 +944,9 @@ class Fabric:
             if basis is not None:
                 self.state['basis'] = basis
             self._save()
-            self.health = {key: value for key, value in self.health.items() if key in {b['object'] for b in planned['balancers'].values()}}
+            # Results of checks that are no longer made must not keep a backend out.
+            checked = {entry['object']: {member['id'] for member in entry['backends']} for entry in planned['balancers'].values() if health_port(entry)}
+            self.health = {key: {member: up for member, up in value.items() if member in checked[key]} for key, value in self.health.items() if key in checked}
             self._apply(planned)
             self.state['applied'] = True
             self.state['appliedAt'] = int(time.time() * 1000)
@@ -935,6 +970,9 @@ class Fabric:
     def attached(self, container_id):
         with self.lock:
             return container_id in set(self.state.get('attached') or [])
+
+    def ready(self, container_id):
+        return namespace('container', container_id) in self.namespaces()
 
     def netns_path(self, container_id):
         return str(NETNS / namespace('container', container_id))
@@ -1044,7 +1082,7 @@ class Fabric:
     def _ensure_checker(self):
         if self.checker and self.checker.is_alive():
             return
-        if not any(entry['health'] for entry in getattr(self, 'planned', {}).get('balancers', {}).values()):
+        if not any(health_port(entry) for entry in getattr(self, 'planned', {}).get('balancers', {}).values()):
             return
         self.checker = threading.Thread(target=self._check_loop, daemon=True)
         self.checker.start()
@@ -1062,20 +1100,20 @@ class Fabric:
         """One round of TCP checks from inside each balancer. Returns False when nothing needs checking."""
         with self.lock:
             planned = getattr(self, 'planned', None)
-            balancers = [(name, entry) for name, entry in (planned or {}).get('balancers', {}).items() if entry['health']]
-        if not balancers:
-            return False
+            balancers = [(name, entry) for name, entry in (planned or {}).get('balancers', {}).items() if health_port(entry)]
+            if not balancers:
+                self.checker = None  # the next balancer that wants checks starts it again
+                return False
         for name, entry in balancers:
-            port = next((port for port in entry['ports'] if port['protocol'] == 'tcp'), None)
-            if port is None:
-                continue
+            port = health_port(entry)
             targets = {member['id']: (member['ip'], port['target']) for member in entry['backends']}
             results = probe(name, targets)
             with self.lock:
-                before = self.health.get(entry['object'], {})
-                if results != before:
+                if getattr(self, 'planned', None) is not planned:
+                    return True  # the drawing changed meanwhile
+                if results != self.health.get(entry['object'], {}):
                     self.health[entry['object']] = results
-                    if getattr(self, 'planned', None) is planned and name in self.namespaces():
+                    if name in self.namespaces():
                         self._ruleset(name, planned['namespaces'][name], planned)
         return True
 

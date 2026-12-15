@@ -1,4 +1,5 @@
-import importlib.util,ipaddress,unittest
+import copy,importlib.util,ipaddress,tempfile,types,unittest
+from unittest import mock
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('agora_fabric',Path(__file__).resolve().parents[1]/'guest/fabric.py')
 fabric=importlib.util.module_from_spec(spec);spec.loader.exec_module(fabric)
@@ -89,7 +90,7 @@ class PlanTests(unittest.TestCase):
   text=fabric.ruleset(name,self.plan['namespaces'][name],self.plan)
   iface='n'+fabric.short('swA')
   self.assertIn(f'iifname "{iface}" jump acl0_in',text);self.assertIn(f'oifname "{iface}" jump acl0_out',text)
-  self.assertIn('ct state established,related accept',text)
+  self.assertIn('ct direction reply ct state established accept',text);self.assertNotIn('ct state established accept',text.replace('ct direction reply ct state established accept',''))
   self.assertIn('tcp dport 22 counter drop comment "r0"',text)
   self.assertIn('ip saddr 10.0.0.0/8 meta l4proto icmp counter accept comment "r1"',text)
   self.assertIn('ip daddr 10.0.0.0/8 meta l4proto icmp counter accept comment "r1"',text)
@@ -113,5 +114,48 @@ class PlanTests(unittest.TestCase):
   planned=fabric.plan(topo,{},[ipaddress.ip_network('10.205.0.0/30')])
   self.assertIn('a',planned['issues']);self.assertIn('lb',planned['issues']);self.assertIn('loose',planned['issues']);self.assertIn('r',planned['issues'])
   self.assertNotIn(fabric.namespace('switch','a'),planned['namespaces'])
+
+ def test_equal_paths_take_the_same_router_both_ways(self):
+  topo=drawn();topo['routers'].append({'id':'r0','name':'twin','nat':False});topo['links']+=[{'node':'r0','switch':'swA','acl':None},{'node':'r0','switch':'swB','acl':None}]
+  planned=fabric.plan(fabric.topology(topo),self.plan['allocations'])
+  gateways={link['address'].split('/')[0] for link in planned['links'] if link['node']=='r0'}
+  there=dict(planned['routes'][fabric.namespace('container','c1')])['192.168.50.0/24'];back=dict(planned['routes'][fabric.namespace('container','c2')])['10.88.1.0/24']
+  self.assertTrue({there,back}<=gateways,(there,back,gateways))
+
+class ApplyTests(unittest.TestCase):
+ """What is run when a drawing changes. `ip` and `nft` are recorded; namespaces are a set."""
+ def setUp(self):
+  folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup);self.folder=Path(folder.name)
+  patches=[mock.patch.object(fabric,'NETNS',self.folder/'netns'),mock.patch.object(fabric.Fabric,'namespaces',lambda f:set(self.live)),
+           mock.patch.object(fabric.Fabric,'require_tools'),mock.patch.object(fabric.Fabric,'load_modules'),mock.patch.object(fabric.Fabric,'_ensure_checker'),mock.patch.object(Path,'write_text',self.write_text(Path.write_text))]
+  for patch in patches:patch.start();self.addCleanup(patch.stop)
+  (self.folder/'netns').mkdir();self.live=set();self.busy=set();self.calls=[];self.loaded=[]
+  self.fabric=fabric.Fabric(self.folder/'work',self.command)
+ @staticmethod
+ def write_text(real):return lambda path,*args:None if str(path).startswith('/proc/') else real(path,*args)
+ def command(self,args,stdin=None,check=True):
+  self.calls.append(args)
+  if args[:3]==['ip','netns','add']:self.assertFalse((self.folder/'netns'/args[3]).exists(),'left over from the previous boot');self.live.add(args[3])
+  if args[:3]==['ip','netns','del']:self.live.discard(args[3])
+  if args[:3]==['ip','netns','exec'] and 'nft' in args and stdin and 'chain' in stdin:self.loaded.append(args[3])
+  out='123\n' if args[:3]==['ip','netns','pids'] and args[3] in self.busy else '[]' if '-j' in args else ''
+  return types.SimpleNamespace(returncode=0,stdout=out,stderr='')
+ def test_a_running_container_keeps_its_namespace_while_unplugged(self):
+  c1,c2=fabric.namespace('container','c1'),fabric.namespace('container','c2');topo=drawn();self.fabric.apply(topo);self.busy={c1}
+  self.fabric.apply(drawn(links=[link for link in topo['links'] if link['node'] not in('c1','c2')]))
+  self.assertIn(c1,self.live);self.assertNotIn(c2,self.live);self.assertFalse(self.fabric.attached('c1'))
+  self.calls.clear();self.fabric.apply(topo);self.assertNotIn(['ip','netns','add',c1],self.calls);self.assertIn(['ip','netns','add',c2],self.calls)
+ def test_files_of_the_previous_boot_are_not_namespaces(self):
+  name=fabric.namespace('container','c1');self.fabric.apply(drawn());self.live.clear();(self.folder/'netns'/name).touch()
+  self.fabric.restore();self.assertIn(name,self.live);self.assertTrue(self.fabric.summary()['applied'])
+ def test_only_changed_rules_are_loaded_again(self):
+  topo=drawn();self.fabric.apply(topo);self.assertIn(fabric.namespace('balancer','lb'),self.loaded);self.loaded.clear()
+  topo['switches'][0]['name']='renamed';self.fabric.apply(topo);self.assertNotIn(fabric.namespace('balancer','lb'),self.loaded)
+  topo['balancers'][0]['algorithm']='random';self.fabric.apply(topo);self.assertIn(fabric.namespace('balancer','lb'),self.loaded);self.assertNotIn(fabric.namespace('container','c1'),self.loaded)
+ def test_turning_checks_off_brings_failed_backends_back(self):
+  topo=drawn();self.fabric.apply(topo);self.fabric.health={'lb':{'c2':False,'c3':True}}
+  fewer=copy.deepcopy(topo);fewer['balancers'][0]['backends']=['c3'];self.fabric.apply(fewer);self.assertEqual(self.fabric.health,{'lb':{'c3':True}})
+  self.fabric.health={'lb':{'c2':False}};topo['balancers'][0]['health']=False;self.fabric.apply(topo);self.assertEqual(self.fabric.health,{})
+  name=fabric.namespace('balancer','lb');self.assertIn('mod 2',self.fabric.rules[name])
 
 if __name__=='__main__':unittest.main()

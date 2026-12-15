@@ -117,7 +117,7 @@ main 외의 선언을 수정해 같은 이름으로 재정의하거나 JavaScrip
 커널은 UID 1000과 제한된 cgroup에서만 실행되고 요청 사이에는 동결됩니다.
 종료된 셀의 자식 프로세스는 정리합니다. 시간·출력 제한이나 프로세스 종료 시
 전체 메모리 환경을 초기화하고 클라이언트에 알립니다. 일반 코드 예외는 앞서
-정의한 상태를 보존합니다. 15분 유휴 종료와 VM 재시작 후에는 메모리가 초기화됩니다.
+정의한 상태를 보존합니다. 30분 유휴 종료와 VM 재시작 후에는 메모리가 초기화됩니다.
 
 호스트에서 다음을 한 번 수행합니다. 이미지 준비 단계는 패키지를 내려받으므로
 호스트 인터넷이 필요합니다. 완성된 게스트의 외부 통신은 위 NAT 정책을 따릅니다.
@@ -182,7 +182,7 @@ SDK 호출과 내부 주소/다른 포트 차단을 확인합니다. 실행 전�
 서비스가 실행 중인지 검사하고 Spring에만 관리자 소켓을 연결합니다.
 
 동시에 최대 4개 VM, 캔버스별 단일 실행, 기본 템플릿에서 VM당 1 GiB 메모리와 6 GiB 디스크를
-사용합니다. 실행은 15초, 코드와 출력은 각각 64 KiB로 제한됩니다. 15분간
+사용합니다. 실행은 15초, 코드와 출력은 각각 64 KiB로 제한됩니다. IDE가 열려 있거나 스테이징 파일이 남아 있으면 브로커가 30초마다 VM 사용을 갱신합니다. 연결된 터미널도 VM을 유지합니다. 마지막 활동 후 30분간
 사용하지 않은 VM은 중지하지만 디스크는 보관합니다. 현재 최대 32개 캔버스
 디스크를 보관하며, 캔버스를 삭제해도 디스크는 자동 삭제하지 않습니다. 디스크는
 공간을 미리 할당하고 호스트에 최소 8 GiB를 남길 수 없으면 생성하지 않습니다. 운영자는
@@ -562,6 +562,18 @@ Code objects can also use `lean4` (runtime catalog entry `lean4`, worker `runtim
 
 Lean code objects run independently: definitions are not shared between objects. Use notebook cells for accumulated definitions. Only Lean's core libraries (Init, Std, Lean) are bundled; Mathlib is not. A check that imports `Lean` peaks around 0.5GB, which fits the smallest worker memory template (768MiB). The agent manifest now also ships `artifact_worker.py`, `lean_worker.py` and `runtime_options.py` to stopped guests. Guest test: `runtime/tests/lean_container.py`, run as UID 1000 in the guest image.
 
+### VM lifetime
+
+How long an unused canvas VM stays on is a setting of its canvas (`lifetime` in `STATE/settings/<id>.json`, changed with the manager's `lifetime_set` action and the settings revision, never restarting the VM):
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `idle` (default): stop `idleMinutes` after the last use. `until`: stay on at least to `until` (epoch ms, at most 30 days ahead), then as `idle`. `always`: never stop for being idle. |
+| `idleMinutes` | One of 10, 30, 60, 180, 360, 720, 1440; 30 by default. |
+| `keepContainers` | Default true. Every 2 min the manager asks the guest (port 5004, `activity`) for running containers and unfinished image or start jobs; any of them restarts the idle time. A guest that does not answer counts as it last did for five checks. |
+
+The setting never starts a VM, so a host reboot still leaves VMs off until they are used. VMs kept on occupy the `MAX_ACTIVE` slots, vCPUs and memory of the host. A VM running an older guest agent is not asked, so its containers do not keep it on until it restarts with the new agent. Tests: `python3 -m unittest runtime/tests/test_lifetime.py`.
+
 ### VM resource monitor
 
 `runtime/guest/metrics.py` (VSOCK port 5005, started by `runner.py`) samples the guest every 2 s and keeps 15 minutes in memory: CPU by kind (user, system, iowait, steal), memory (used, cache, available, swap), disk and network rates (loopback excluded), load and PSI pressure. On request it adds per-core CPU, the meminfo breakdown, file systems, per-disk utilisation and await, interfaces, TCP counters, the `agora-job` / `agora-terminal` / `agora-containers` cgroups, each container object (cgroup `libpod-<id>` matched to its `agora.object` label) and the top processes by CPU and memory. Process names come from `/proc/<pid>/status`; command lines are never read, and container users (the subordinate UID range) are shown as `container`.
@@ -574,8 +586,12 @@ Canvas `container` and `container-image` objects are served by `runtime/guest/co
 
 - Isolation: `--userns=auto:size=65536` (`containers:1000000:1000000000` in subuid/subgid), so container root is an unprivileged UID range in the VM. The range stays below 2³¹ so `ping_group_range` can allow ICMP in container network namespaces. The service also applies `--security-opt=no-new-privileges`, cgroup v2 limits under `/agora-containers` (memory = half the worker memory, 256 pids, vCPUs from the resource template), and VM NAT networking (`--network=host`).
 - Built images are content addressed: `localhost/agora-dockerfile:<sha256(Dockerfile)[:40]>`. They are built with `--squash-all`, because layers committed inside a user namespace cannot be stacked under another one at run time. There is no build context, so `COPY`/`ADD` of local files does not work; use `RUN`.
-- Changing a container's command, environment or connected image recreates the container on its next start, discarding that container's own files. Containers stop when the VM stops after being idle. While a participant is watching a running container, polling counts as activity and keeps the VM up.
+- Changing a container's command, environment or connected image recreates the container on its next start, discarding that container's own files. Containers stop when the VM stops; running containers count as use and keep it up (see VM lifetime).
 - Request path: browser → canvas socket (Wall broker: execute permission) → Spring `/runtime/containers` (execute on the object; write also required for `remove`/`image_remove`) → manager `container` action → guest. A VM that is stopped answers `status`/`logs`/`stop` without booting.
 - Deploy: the guest image needs Podman and the `overlay` module, so run `prepare-guest` and `upgrade-guest` for a new guest version, then `install` for the manager and agent files. Until then, requests answer `CONTAINER_ENGINE_MISSING`, and running VMs with an old agent answer `CONTAINER_AGENT_UPGRADE_REQUIRED` until they stop after being idle.
-- Network functions (`runtime/guest/fabric.py`): containers connected to a drawn switch leave `--network=host` and run in a network namespace of their own (`agc-<hash>`), with an `/etc/hosts` naming the objects on their networks. A **switch** is a Linux bridge in its own namespace (`ags-`), with a subnet chosen by the user or taken from 10.88.0.0/16. A **router** (`agr-`) forwards between the switches it is connected to; every router learns routes to every subnet it can reach, and with NAT it gets a /30 uplink from 10.89.0.0/16 that the VM masquerades (the VM drops new connections arriving from uplinks). A **load balancer** (`agl-`) DNATs its virtual address and ports to its backend containers with nftables (`numgen inc`/`random` or `jhash ip saddr`), with per-backend counters and optional TCP health checks every 5 s. An **ACL** on a link is a stateful nftables chain in the endpoint's namespace (`in` = towards the endpoint), first match wins, established replies always pass. IPv6 is off in these namespaces so nothing bypasses an ACL. Allocations persist in `/var/lib/agora-containers/network.json`; after a VM restart the network is rebuilt from it. Changing which switches a container is on recreates it on its next start. `prepare-guest` copies the veth, bridge and nf_tables modules; the guest image adds `nftables` and empties Podman's `default_sysctls` (they cannot be set in a namespace owned by the VM's root user namespace).
+- The agent sets its own `PATH`: the guest's init execs it without one, and Python then finds nothing in `/usr/sbin` (`insmod`, `ip`, `nft`). Without `insmod` the overlay module is missing and Podman refuses every request with "kernel does not support overlay fs".
+- Overlapping requests: `stop` and `remove` call off an unfinished start and wait for it to end; a `start` waits for a cancelled one. `prune {containers}` stops containers whose objects were deleted (Spring checks each against the canvas); `status` lists running containers it was not asked about as `unlisted`.
+- Commands: without shell syntax they go to the image's entrypoint script as separate words, so that it can prepare data and change the user (`postgres -c …`); other commands run in `/bin/sh -c`, replacing an entrypoint that is a program itself.
+- Disk: pulls and builds stop when less than 32 MiB is free, because Podman cannot even record a stop on a full disk. The default 6 GiB disk has only about 220 MiB left beside the language runtimes: enough for `python:3.12-slim`, not for two such images.
+- Network functions (`runtime/guest/fabric.py`): containers connected to a drawn switch leave `--network=host` and run in a network namespace of their own (`agc-<hash>`), with an `/etc/hosts` naming the objects on their networks. A **switch** is a Linux bridge in its own namespace (`ags-`), with a subnet chosen by the user or taken from 10.88.0.0/16. A **router** (`agr-`) forwards between the switches it is connected to; every router learns routes to every subnet it can reach, and with NAT it gets a /30 uplink from 10.89.0.0/16 that the VM masquerades (the VM drops new connections arriving from uplinks). A **load balancer** (`agl-`) DNATs its virtual address and ports to its backend containers with nftables (`numgen inc`/`random` or `jhash ip saddr`), with per-backend counters and optional TCP health checks every 5 s. An **ACL** on a link is a stateful nftables chain in the endpoint's namespace (`in` = towards the endpoint), first match wins, replies always pass; what the opener of a connection sends is checked every time, so a new rule also ends open connections. IPv6 is off in these namespaces so nothing bypasses an ACL. Allocations persist in `/var/lib/agora-containers/network.json`; after a VM restart the network is rebuilt from it. A running container that is unplugged from its last switch keeps its (empty) namespace, so it can be plugged in again without a restart; a container that joins its first switch, or stays without one, is recreated on its next start. `prepare-guest` copies the veth, bridge and nf_tables modules; the guest image adds `nftables` and empties Podman's `default_sysctls` (they cannot be set in a namespace owned by the VM's root user namespace).
 - Tests: `python3 -m unittest runtime/tests/test_containers.py runtime/tests/test_fabric.py` (fake Podman and ip/nft). Real network test: `runtime/tests/fabric_container.py` in the same privileged container as below (switches, routing, NAT, load balancing, ACLs, rebuild after reboot). To test against real Podman, build an image from the guest image that adds the same Podman step and `containers.py`, then run `docker run --rm --privileged --cgroupns=private --mount type=tmpfs,dst=/var/lib/containers,tmpfs-size=3g -v $PWD/runtime/tests/containers_container.py:/tests/containers.py:ro <image> python3 /tests/containers.py -v`.

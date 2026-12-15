@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# Without it, what the runner starts finds nothing in /usr/sbin.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc -o hidepid=2 proc /proc || mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev || true

@@ -23,6 +23,7 @@ class ManagerTests(unittest.TestCase):
                     # Network edits wait for the next container start instead of booting the VM.
                     self.assertEqual(manager.execute({**status,'request':{'operation':'network_apply','topology':{},'basis':3}}),{'vm':'stopped','applied':False})
                     self.assertEqual(manager.execute({**status,'request':{'operation':'network_status','object':'sw'}})['present'],False)
+                    self.assertEqual(manager.execute({**status,'request':{'operation':'prune','containers':['box']}}),{'vm':'stopped','stopped':[]})
                     self.assertEqual(manager.execute({**status,'request':{**status['request'],'network':True}})['network'],{})
                     prepare.assert_not_called();exchange.assert_not_called()
                     prepare.return_value=state/'canvases'/'7'/'vsock';exchange.return_value={'container':'a'}

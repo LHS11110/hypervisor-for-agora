@@ -118,6 +118,7 @@ class FabricIntegration(unittest.TestCase):
    self.s({'operation':'stop','container':identifier});self.wait(identifier)
   for name in sorted(self.service.fabric.namespaces()):
    subprocess.run(['ip','netns','del',name],check=True)
+   (fabric.NETNS/name).touch()  # /run is on disk: the files outlive the boot
   self.service.fabric.restore()
   self.s({'operation':'start','container':'c1','image':CLIENT,'command':'exec sleep 3600'})
   self.assertEqual(self.wait('c1')['status'],'running')
@@ -129,7 +130,7 @@ class FabricIntegration(unittest.TestCase):
 
   # detaching from every switch: back to the VM network on the next start
   self.s({'operation':'network_apply','topology':{'containers':[{'id':'c1'}]},'basis':4})
-  self.assertEqual(self.service.fabric.namespaces(),set())
+  self.assertEqual(self.service.fabric.namespaces(),{fabric.namespace('container',c) for c in ('c1','c2')},'running ones keep theirs, unplugged')
   for identifier in ('c1','c2','c3','c4'):
    self.s({'operation':'remove','container':identifier})
   self.s({'operation':'start','container':'c1','image':CLIENT,'command':'exec sleep 3600'});self.wait('c1')

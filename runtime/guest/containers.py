@@ -6,12 +6,14 @@ UID range of the VM. They share the VM's NAT network and run in one bounded
 cgroup. Images and container layers stay on the VM disk; the engine's runtime
 state is reset on every boot because the VM stops when it is idle.
 """
+import contextlib
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import selectors
+import shlex
 import shutil
 import socket
 import subprocess
@@ -19,6 +21,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+
+# The guest's init execs the runner without PATH, and Python then searches only /bin and
+# /usr/bin: insmod, ip and nft are in /usr/sbin, and Podman looks for its helpers here too.
+os.environ.setdefault('PATH', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
 
 
 def _sibling(name, module):
@@ -57,7 +64,16 @@ BUILD_TIMEOUT = 1800
 EXEC_TIMEOUT = 15
 JOB_RETENTION = 600
 CONCURRENT_JOBS = 2
-OPERATIONS = {'status', 'image_prepare', 'image_remove', 'start', 'stop', 'remove', 'logs', 'exec', 'network_apply', 'network_status'}
+# Pulls and builds stop while this much is free: on a full disk the engine cannot even save
+# that a container was stopped, and everything else in the VM fails with it.
+DISK_RESERVE = 32 * 1024 * 1024
+SHELL_WORDS = {'cd', 'exec', 'export', 'set', 'source', '.', 'eval', 'if', 'for', 'while', 'until', 'case', 'trap', 'ulimit', 'umask', 'unset', 'wait', 'exit'}
+DISK_FULL = 'VM 디스크 공간이 부족합니다. 실행 환경 설정에서 디스크 용량을 늘리거나, 쓰지 않는 이미지와 컨테이너를 삭제한 뒤 다시 시도하세요.'
+# How long a request waits for a cancelled job of the same object to let go.
+SETTLE_TIMEOUT = 20
+# States in which a container is in use: it keeps its VM on.
+LIVE_STATES = {'running', 'paused', 'restarting', 'stopping'}
+OPERATIONS = {'status', 'image_prepare', 'image_remove', 'start', 'stop', 'remove', 'logs', 'exec', 'network_apply', 'network_status', 'activity', 'prune'}
 OBJECT_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
 ENV_KEY = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 DOCKERFILE_REPOSITORY = 'localhost/agora-dockerfile'
@@ -159,6 +175,34 @@ def environment(value):
     return cleaned
 
 
+def image_entrypoint(image):
+    value = (image.get('Config') or {}).get('Entrypoint') or []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def runs_arguments(entrypoint):
+    """Whether an entrypoint runs the command it is given (docker-entrypoint.sh, tini), rather
+    than being a program that would take it for its own arguments (git, python)."""
+    names = [str(part).rsplit('/', 1)[-1].lower() for part in entrypoint]
+    return any(name.endswith('.sh') or 'entrypoint' in name or name in ('tini', 'tini-static', 'dumb-init', 'catatonit', 'init', 'env') for name in names)
+
+
+def plain_words(command):
+    """The words of a command that needs no shell, else None.
+
+    An image's own script looks at the first word ("postgres", "redis-server") to prepare the
+    data and change the user; behind `sh -c` it would not recognise the command."""
+    if re.search(r'[$`|&;<>(){}\[\]*?~#!\n\\]', command):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if not words or '=' in words[0] or words[0] in SHELL_WORDS:
+        return None
+    return words
+
+
 def container_name(identifier):
     return NAME_PREFIX + identifier
 
@@ -179,9 +223,30 @@ def _tail(text, limit=MAX_OUTPUT):
     return data[-limit:].decode('utf-8', errors='ignore'), True
 
 
+def _reason(text, fallback=''):
+    """What went wrong in an engine's output: its error, not the log lines around it."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if any('no space left on device' in line or 'disk is full' in line for line in lines):
+        return DISK_FULL
+    errors = [line for line in lines if line.lower().startswith('error:')]
+    return ((errors or lines or [fallback])[-1])[:600]
+
+
 def _failure(result, fallback):
-    message = (result.stderr or result.stdout or '').strip().splitlines()
-    return (message[-1] if message else fallback)[:600]
+    return _reason(result.stderr or result.stdout or '', fallback)
+
+
+def _explain(message, result, fallback):
+    reason = _failure(result, fallback)
+    return reason if reason == DISK_FULL else f'{message} {reason}'.strip()
+
+
+def disk_low():
+    try:
+        disk = os.statvfs(WORK if WORK.is_dir() else '/')
+    except OSError:
+        return False
+    return disk.f_bfree * disk.f_frsize < DISK_RESERVE
 
 
 def _timestamp(value):
@@ -212,6 +277,9 @@ class Job:
         self.process, self.cancelled = None, False
         self.updated = time.time()
         self.finished = None
+        self.done = threading.Event()
+        # The image it is obtaining, for the objects that show that image.
+        self.fetching = None
 
     @property
     def active(self):
@@ -242,6 +310,10 @@ class ContainerService:
         self.jobs = {}
         self.image_locks = {}
         self.slots = threading.BoundedSemaphore(CONCURRENT_JOBS)
+        # Why containers cannot run in this VM, found while setting it up.
+        self.broken = None
+        # Containers last ended by a request: their exit code says only how they were ended.
+        self.ended = set()
 
     # --- engine -----------------------------------------------------------
     def _command(self, args):
@@ -261,20 +333,25 @@ class ContainerService:
         """Run an engine command, keeping a short tail of its output for the job."""
         if shutil.which(self.engine) is None:
             raise EngineMissing()
+        if disk_low():
+            raise JobFailed(DISK_FULL)
+        # Downloads in progress are kept here, so that one cut short leaves nothing behind.
+        scratch = tempfile.mkdtemp(prefix='tmp-', dir=WORK if WORK.is_dir() else None)
         process = subprocess.Popen(self._command(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   stdin=subprocess.DEVNULL)
+                                   stdin=subprocess.DEVNULL, env={**os.environ, 'TMPDIR': scratch})
         job.process = process
         deadline = time.monotonic() + timeout
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
         try:
             while True:
-                if job.cancelled or time.monotonic() > deadline:
+                full = disk_low()
+                if job.cancelled or full or time.monotonic() > deadline:
                     process.kill()
                     process.wait()
                     if job.cancelled:
                         raise JobFailed('취소되었습니다.')
-                    raise JobFailed('시간 제한을 초과했습니다.')
+                    raise JobFailed(DISK_FULL if full else '시간 제한을 초과했습니다.')
                 if selector.select(.5):
                     data = os.read(process.stdout.fileno(), 8192)
                     if not data:
@@ -285,6 +362,7 @@ class ContainerService:
             selector.close()
             process.stdout.close()
             job.process = None
+            shutil.rmtree(scratch, ignore_errors=True)
 
     # --- inspection -------------------------------------------------------
     def images(self):
@@ -303,6 +381,11 @@ class ContainerService:
             return None
         data = json.loads(result.stdout or '[]')
         return data[0] if data else None
+
+    def _digest(self, reference):
+        """An image pulled by digest has no name to be listed under."""
+        image = self.image(reference)
+        return {'id': image.get('Id', ''), 'size': image.get('Size', 0), 'created': 0} if image else None
 
     def containers(self):
         result = self.run('ps', '-a', '--format', 'json', '--filter', f'label={OBJECT_LABEL}', timeout=30)
@@ -344,9 +427,8 @@ class ContainerService:
 
         def body():
             try:
-                with self.slots:
-                    if not job.cancelled:
-                        work(job)
+                if not job.cancelled:
+                    work(job)
                 job.set('cancelled' if job.cancelled else 'done')
             except JobFailed as error:
                 job.error = str(error)[:600]
@@ -359,6 +441,7 @@ class ContainerService:
                 job.set('error')
             finally:
                 job.finished = time.time()
+                job.done.set()
         threading.Thread(target=body, daemon=True).start()
         return job
 
@@ -369,16 +452,57 @@ class ContainerService:
             process = job.process
             if process and process.poll() is None:
                 process.kill()
+        return job
+
+    def _settle(self, kind, key):
+        """Wait for a cancelled job to end: it must neither undo what comes next nor swallow it."""
+        job = self._job(kind, key)
+        if job and job.active and job.cancelled and not job.done.wait(SETTLE_TIMEOUT):
+            raise ValueError('이전 작업을 정리하는 중입니다. 잠시 후 다시 시도하세요.')
+
+    def _forget(self, kind, key):
+        """An old failure says nothing about an object that was acted on since."""
+        with self.lock:
+            job = self.jobs.get((kind, key))
+            if job and not job.active:
+                del self.jobs[(kind, key)]
+
+    @contextlib.contextmanager
+    def _hold(self, job, lock):
+        """Holds a lock or a slot, unless the job is cancelled while it waits."""
+        while not lock.acquire(timeout=.25):
+            if job.cancelled:
+                raise JobFailed('취소되었습니다.')
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _image_lock(self, reference):
         with self.lock:
             return self.image_locks.setdefault(reference, threading.Lock())
 
     def ensure_image(self, job, spec):
-        reference = spec['reference']
-        with self._image_lock(reference):
+        reference, lock = spec['reference'], self._image_lock(spec['reference'])
+        if lock.locked():
+            # Another object already fetches this image: that is what this one waits for.
+            job.set('building' if spec['source'] == 'dockerfile' else 'pulling')
+        with self._hold(job, lock):
             if self.image(reference):
                 return
+            self._fetch(job, spec)
+
+    @staticmethod
+    def _failed(job, message):
+        if job.cancelled:
+            return JobFailed('취소되었습니다.')
+        reason = _reason(job.log)
+        return JobFailed(reason if reason == DISK_FULL else f'{message} {reason}'.strip())
+
+    def _fetch(self, job, spec):
+        reference = spec['reference']
+        job.fetching = reference
+        with self._hold(job, self.slots):
             if spec['source'] == 'dockerfile':
                 job.set('building')
                 # Layers committed inside a user namespace cannot be stacked under another
@@ -393,16 +517,16 @@ class ContainerService:
                 finally:
                     shutil.rmtree(context, ignore_errors=True)
                 if code:
-                    raise JobFailed('이미지 빌드에 실패했습니다. ' + job.log.strip().splitlines()[-1][:400] if job.log.strip() else '이미지 빌드에 실패했습니다.')
+                    raise self._failed(job, '이미지 빌드에 실패했습니다.')
             else:
                 if reference.startswith('localhost/'):
                     raise JobFailed('이 VM에 없는 로컬 이미지입니다.')
                 job.set('pulling')
                 code = self.stream(job, ['pull', reference], PULL_TIMEOUT)
                 if code:
-                    raise JobFailed('이미지를 내려받지 못했습니다. ' + job.log.strip().splitlines()[-1][:400] if job.log.strip() else '이미지를 내려받지 못했습니다.')
+                    raise self._failed(job, '이미지를 내려받지 못했습니다.')
 
-    def create_args(self, identifier, reference, config, command, env, network='host'):
+    def create_args(self, identifier, reference, config, command, env, network='host', entrypoint=()):
         memory = max(128, int(self.limits['workerMemoryMiB']) // 2)
         if network == 'isolated':
             # The namespace belongs to the VM: the container cannot change its addresses, routes or ACLs.
@@ -418,20 +542,29 @@ class ContainerService:
                 '--hostname', 'c-' + (re.sub(r'[^a-z0-9]', '', identifier.lower())[:20] or 'container')]
         for entry in env:
             args += ['-e', entry]
-        args.append(reference)
-        if command:
-            args += ['/bin/sh', '-c', command]
+        # The command replaces what the image runs, but keeps a script that prepares for it.
+        if command and entrypoint and not runs_arguments(entrypoint):
+            args += ['--entrypoint', '/bin/sh', reference, '-c', command]
+        elif command:
+            words = plain_words(command) if entrypoint else None
+            args += [reference, *(words or ['/bin/sh', '-c', command])]
+        else:
+            args.append(reference)
         return args
 
     def start_container(self, job, identifier, spec, command, env, topology=None, basis=None):
         self.ensure_image(job, spec)
         if job.cancelled:
             return
+        with self._hold(job, self.slots):
+            self._run_container(job, identifier, spec, command, env, topology, basis)
+
+    def _run_container(self, job, identifier, spec, command, env, topology, basis):
         job.set('starting')
         if topology is not None:
             self.fabric.apply(topology, basis)
         network = 'isolated' if self.fabric.attached(identifier) else 'host'
-        if network == 'isolated' and not Path(self.fabric.netns_path(identifier)).exists():
+        if network == 'isolated' and not self.fabric.ready(identifier):
             self.fabric.restore()
         reference = spec['reference']
         image = self.image(reference)
@@ -444,19 +577,21 @@ class ContainerService:
             # The connected image or settings changed: build the environment again.
             removed = self.run('rm', '-f', '-t', '0', name, timeout=60)
             if removed.returncode:
-                raise JobFailed('이전 컨테이너를 정리하지 못했습니다. ' + _failure(removed, ''))
+                raise JobFailed(_explain('이전 컨테이너를 정리하지 못했습니다.', removed, ''))
             current = None
         if current is None:
-            created = self.run(*self.create_args(identifier, reference, config, command, env, network), timeout=120)
+            created = self.run(*self.create_args(identifier, reference, config, command, env, network,
+                                                image_entrypoint(image)), timeout=120)
             if created.returncode:
-                raise JobFailed('컨테이너를 만들지 못했습니다. ' + _failure(created, ''))
+                raise JobFailed(_explain('컨테이너를 만들지 못했습니다.', created, ''))
         elif current['status'] == 'running':
             return
         if job.cancelled:
             return
+        self.ended.discard(identifier)
         started = self.run('start', name, timeout=120)
         if started.returncode:
-            raise JobFailed('컨테이너를 시작하지 못했습니다. ' + _failure(started, ''))
+            raise JobFailed(_explain('컨테이너를 시작하지 못했습니다.', started, ''))
         # `podman ps` may still list the container as created just after start returns.
         for _ in range(40):
             listed = self.run('ps', '-a', '--format', '{{.State}}', '--filter', f'name=^{name}$', timeout=10)
@@ -480,6 +615,8 @@ class ContainerService:
             'exec': {'container', 'command'},
             'network_apply': {'topology', 'basis'},
             'network_status': {'object'},
+            'activity': set(),
+            'prune': {'containers'},
         }[operation] | {'operation'}
         if set(request) - allowed:
             raise ValueError('컨테이너 요청 항목을 확인하세요.')
@@ -491,41 +628,93 @@ class ContainerService:
         if not isinstance(identifiers, list) or not isinstance(references, list) or len(identifiers) > MAX_IDS or len(references) > MAX_IDS:
             raise ValueError('상태를 확인할 객체가 너무 많습니다.')
         identifiers = [object_id(value) for value in identifiers]
-        canonical = {value: normalize_reference(value) for value in references}
+        canonical, invalid = {}, {}
+        for value in references:
+            # One mistyped name must not hide the state of everything else.
+            try:
+                canonical[value] = normalize_reference(value)
+            except ValueError as error:
+                invalid[str(value)[:255]] = {'status': 'missing', 'job': {'status': 'error', 'error': str(error)}}
         known = self.containers() if identifiers else {}
         present = self.images() if canonical else {}
         containers = {}
         for identifier in identifiers:
             state = dict(known.get(identifier) or {'status': 'missing'})
             state.pop('config', None)
+            if identifier in self.ended and state.get('exitCode') in (137, 143):
+                state['exitCode'] = None
+            if state['status'] == 'exited' and not state.get('exitedAt'):
+                # It ended with the VM: the engine never saw its exit code and reports 0.
+                state['exitCode'] = None
             job = self._job('container', identifier)
             if job:
                 state['job'] = job.view()
             containers[identifier] = state
-        images = {}
+        images = invalid
+        with self.lock:
+            fetching = [job for job in self.jobs.values() if job.active]
         for original, reference in canonical.items():
-            found = present.get(reference)
+            found = present.get(reference) or (self._digest(reference) if '@' in reference else None)
             state = {'status': 'ready', 'reference': reference, **found} if found else {'status': 'missing', 'reference': reference}
             job = self._job('image', reference)
+            if not (job and job.active):
+                # A container that is starting may be the one that fetches it.
+                job = next((other for other in fetching if other.fetching == reference), job)
             if job:
                 state['job'] = job.view()
             images[original] = state
         result = {'containers': containers, 'images': images, 'engine': True}
+        # Running without having been asked about: perhaps their objects were deleted.
+        unlisted = [key for key, state in known.items() if key not in containers and state['status'] in LIVE_STATES]
+        if unlisted:
+            result['unlisted'] = unlisted[:MAX_IDS]
         if request.get('network'):
             result['network'] = self.fabric.summary()
         return result
+
+    def op_activity(self, _request):
+        """What keeps this VM in use: asked by the hypervisor before it stops an idle VM."""
+        with self.lock:
+            jobs = sum(1 for job in self.jobs.values() if job.active)
+        try:
+            live = sum(1 for state in self.containers().values() if state['status'] in LIVE_STATES)
+        except EngineMissing:
+            live = 0
+        return {'running': live, 'jobs': jobs}
+
+    def op_prune(self, request):
+        """Stops containers whose objects were deleted from the canvas; their files stay, so undoing works."""
+        identifiers = request.get('containers')
+        if not isinstance(identifiers, list) or len(identifiers) > MAX_IDS:
+            raise ValueError('컨테이너 목록을 확인하세요.')
+        gone = {object_id(value) for value in identifiers}
+        for key in gone:
+            self._cancel('container', key)
+        for key in gone:
+            self._settle('container', key)
+        stopped = [key for key, state in self.containers().items() if key in gone and state['status'] in LIVE_STATES]
+        # In one command: several containers get their time to end together.
+        if stopped:
+            self.ended.update(stopped)
+            result = self.run('stop', '-t', '5', *map(container_name, stopped), timeout=35)
+            if result.returncode:
+                raise OSError(_failure(result, 'stop failed'))
+        return {'stopped': stopped}
 
     def op_image_prepare(self, request):
         spec = image_spec(request.get('image'))
         found = self.image(spec['reference'])
         if found:
             return {'status': 'ready', 'reference': spec['reference'], 'id': found.get('Id', ''), 'size': found.get('Size', 0)}
+        self._settle('image', spec['reference'])
         job = self._launch('image', spec['reference'], lambda job: self.ensure_image(job, spec))
         return {'status': 'missing', 'reference': spec['reference'], 'job': job.view()}
 
     def op_image_remove(self, request):
         spec = image_spec(request.get('image'))
         self._cancel('image', spec['reference'])
+        self._settle('image', spec['reference'])
+        self._forget('image', spec['reference'])
         if not self.image(spec['reference']):
             return {'removed': True, 'reference': spec['reference']}
         result = self.run('rmi', spec['reference'], timeout=120)
@@ -546,14 +735,19 @@ class ContainerService:
             fabric.topology(topology)
         if basis is not None and (type(basis) is not int or basis < 0):
             raise ValueError('네트워크 구성의 기준 버전을 확인하세요.')
+        # Started again right after a stop: the cancelled start has to end first.
+        self._settle('container', identifier)
         job = self._launch('container', identifier, lambda job: self.start_container(job, identifier, spec, command, env, topology, basis))
         return {'container': identifier, 'reference': spec['reference'], 'job': job.view()}
 
     def op_stop(self, request):
         identifier = object_id(request.get('container'))
         self._cancel('container', identifier)
+        self._settle('container', identifier)
+        self._forget('container', identifier)
         if identifier not in self.containers():
             return {'stopped': True}
+        self.ended.add(identifier)
         result = self.run('stop', '-t', '5', container_name(identifier), timeout=30)
         if result.returncode:
             raise OSError(_failure(result, 'stop failed'))
@@ -562,6 +756,8 @@ class ContainerService:
     def op_remove(self, request):
         identifier = object_id(request.get('container'))
         self._cancel('container', identifier)
+        self._settle('container', identifier)
+        self._forget('container', identifier)
         result = self.run('rm', '-f', '-t', '0', '--ignore', container_name(identifier), timeout=60)
         if result.returncode:
             raise OSError(_failure(result, 'remove failed'))
@@ -606,14 +802,29 @@ class ContainerService:
     def setup(self):
         try:
             if 'overlay' not in Path('/proc/filesystems').read_text() and MODULE.is_file():
-                subprocess.run(['insmod', str(MODULE)], check=False, capture_output=True)
-        except OSError:
-            pass
+                loaded = subprocess.run(['insmod', str(MODULE)], check=False, capture_output=True, text=True)
+                # `File exists`: it was loaded in the meantime.
+                if loaded.returncode and 'File exists' not in loaded.stderr:
+                    self.broken = f'overlay: {loaded.stderr.strip()[:200]}'
+        except OSError as error:
+            self.broken = f'overlay: {error}'[:200]
+        if self.broken:
+            print(f'containers: {self.broken}', flush=True)
+        # Container root is an unprivileged user of the VM, whose network it shares: let it listen
+        # on 80 and ping, as under Docker. (Drawn networks set the same in their namespaces.)
+        for name, value in (('ip_unprivileged_port_start', '0'), ('ping_group_range', '0 2147483647')):
+            try:
+                (Path('/proc/sys/net/ipv4') / name).write_text(value)
+            except OSError:
+                pass
         # The VM disk keeps /run across idle stops; stale engine state would
         # report containers of the previous boot as still running.
         for path in ('/run/containers', '/run/libpod', '/run/crun'):
             shutil.rmtree(path, ignore_errors=True)
         WORK.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # What a pull or build was writing when the VM stopped.
+        for left in [*WORK.glob('tmp-*'), *WORK.glob('build-*'), *Path('/var/tmp').glob('container_images_storage*')]:
+            shutil.rmtree(left, ignore_errors=True)
         try:
             CGROUP.mkdir(exist_ok=True)
             (CGROUP / 'memory.max').write_text(str(int(self.limits['workerMemoryMiB']) * 1024 * 1024))
@@ -635,7 +846,9 @@ class ContainerService:
         except ValueError as error:
             return {'error': 'CONTAINER_REQUEST_INVALID', 'message': str(error)[:400]}
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-            return {'error': 'CONTAINER_UNAVAILABLE', 'message': f'{type(error).__name__}: {error}'[:400]}
+            if DISK_FULL in str(error):
+                return {'error': 'CONTAINER_REQUEST_INVALID', 'message': DISK_FULL}
+            return {'error': 'CONTAINER_UNAVAILABLE', 'message': ' · '.join(filter(None, [self.broken, f'{type(error).__name__}: {error}']))[:400]}
 
     def connection(self, conn, peer, slots):
         try:
