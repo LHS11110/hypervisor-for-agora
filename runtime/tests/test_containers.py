@@ -227,6 +227,48 @@ class EngineTests(unittest.TestCase):
   self.assertIn('/usr/sbin',found.stdout.split(':'),found.stderr)
 
 
+class BuildTests(unittest.TestCase):
+ """Dockerfiles with files: what code objects of the canvas are built from."""
+ SPEC={'source':'dockerfile','dockerfile':'FROM debian\nCOPY app/ ./\n','files':{'app/main.py':'print("한글")\n','app/분석.py':'x=1\n'},'owner':'frame'}
+ def test_a_build_is_named_after_its_files_too(self):
+  spec=containers.image_spec(self.SPEC)
+  # The same build in tests/frameBuild.test.js of the web app.
+  self.assertEqual(spec['reference'],'localhost/agora-dockerfile:16e368b21ec58660b8e0939688a964c6f34ccccb')
+  changed=containers.image_spec({**self.SPEC,'files':{**self.SPEC['files'],'app/main.py':'print(1)\n'}})
+  self.assertNotEqual(spec['reference'],changed['reference'])
+  plain={'source':'dockerfile','dockerfile':self.SPEC['dockerfile']}
+  self.assertEqual(containers.image_spec({**plain,'files':{},'owner':'a'})['reference'],containers.image_spec(plain)['reference'])
+ def test_files_stay_in_the_build_folder(self):
+  for path in ('../x','/etc/passwd','a/../b','a//b','./a','a\\b','a\nb','Dockerfile','','a/','😀'):
+   with self.assertRaises(ValueError,msg=path):containers.image_spec({**self.SPEC,'files':{path:'x'}})
+  for files in ({'a':1},{'a':'x','a/b':'y'},{'a':'x'*(400*1024)},{f'f{n}':'' for n in range(81)},['a']):
+   with self.assertRaises(ValueError):containers.image_spec({**self.SPEC,'files':files})
+  for bad in ({'requires':[{'dockerfile':'RUN true'}]},{'requires':[{'dockerfile':'FROM x','owner':'a'}]},{'requires':[{'dockerfile':'FROM x'}]*5},{'owner':'../a'}):
+   with self.assertRaises(ValueError):containers.image_spec({**self.SPEC,**bad})
+  with self.assertRaises(ValueError):containers.image_spec({'source':'registry','reference':'alpine','files':{}})
+ def test_stages_are_built_once_and_earlier_builds_are_replaced(self):
+  service=FakeService();stage={'dockerfile':'FROM debian\nRUN apt-get install gcc\n'};request={**self.SPEC,'requires':[stage]}
+  stage_name=containers.image_spec({**stage,'source':'dockerfile'})['reference'];built=[]
+  original=service.run
+  def run(*args,timeout=30):
+   if args[0]=='images' and '--filter' in args:service.calls.append(args);return done(args,stdout='\n'.join(service.present))
+   if args[0]=='rmi':service.calls.append(args);service.present.pop(args[1]);return done(args)
+   return original(*args,timeout=timeout)
+  def stream(job,args,timeout):
+   folder=Path(args[-1]);built.append({str(f.relative_to(folder)):f.read_text() for f in folder.rglob('*') if f.is_file()})
+   self.assertIn(containers.OWNER_LABEL+'=frame',args);return FakeService.stream(service,job,args,timeout)
+  service.run,service.stream=run,stream
+  first=service.handle({'operation':'image_prepare','image':request})['reference'];wait(service,'image',first)
+  self.assertEqual(built,[{},self.SPEC['files']]);self.assertEqual(set(service.present),{stage_name,first})
+  second=service.handle({'operation':'image_prepare','image':{**request,'files':{'app/main.py':'print(2)'}}})['reference'];wait(service,'image',second)
+  self.assertEqual(len(built),3);self.assertEqual(set(service.present),{stage_name,second})
+  service.handle({'operation':'image_remove','image':{**request,'files':{'app/main.py':'print(2)'}}});self.assertEqual(service.present,{})
+ def test_a_failed_build_says_what_the_compiler_said(self):
+  log='[1/2] STEP 3/3: RUN gcc x.c\nx.c:1:14: error: unknown type name\n    1 | int main(){ retrun 0; }\nError: building at STEP "RUN gcc x.c": while running runtime: exit status 1\n'
+  self.assertEqual(containers._build_reason(log),'x.c:1:14: error: unknown type name\n    1 | int main(){ retrun 0; }')
+  self.assertEqual(containers._build_reason('STEP 1/2: FROM nope\nError: creating build container: denied\n'),'Error: creating build container: denied')
+  self.assertEqual(containers._build_reason('STEP 2/2: RUN x\ncc: No space left on device\nno space left on device\n'),containers.DISK_FULL)
+
 class NetworkServiceTests(unittest.TestCase):
  def service(self):
   service=FakeService();service.fabric=FakeFabric();return service

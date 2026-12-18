@@ -130,7 +130,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','runtime_options.py')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','paas.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','runtime_options.py')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 
@@ -220,11 +220,13 @@ def settings(canvas_id):
     languages={language:options.normalize(language,stored['languages'].get(language)) for language in options.CATALOG}
     key=stored.get('resourceTemplate',options.DEFAULT_RESOURCE_TEMPLATE)
     options.resource_template(key)
+    base=STATE/'base.raw'
+    minimum=base.stat().st_size//1024**3 if base.is_file() else options.DEFAULT_DISK_GIB
     return {'revision':stored['revision'],'languages':languages,'catalog':options.catalogue(),
             'resourceTemplate':key,'resourceTemplates':options.RESOURCE_TEMPLATES,
-            'diskGiB':max(options.disk_size(stored.get('diskGiB',options.DEFAULT_DISK_GIB)),
+            'diskGiB':max(minimum,options.disk_size(stored.get('diskGiB',options.DEFAULT_DISK_GIB)),
                           ((CANVASES/str(canvas_id)/'guest.raw').stat().st_size//1024**3 if (CANVASES/str(canvas_id)/'guest.raw').exists() else 0)),
-            'diskSizesGiB':options.DISK_SIZES_GIB,
+            'diskSizesGiB':[size for size in options.DISK_SIZES_GIB if size>=minimum],
             'lifetime':options.stored_lifetime(stored.get('lifetime')),'idleMinuteChoices':options.IDLE_MINUTES}
 
 
@@ -388,10 +390,10 @@ def _terminal_guest_path(canvas_id, operation, lock, defer_upgrade=False):
         return prepare(canvas_id)
 
 
-CONTAINER_OPERATIONS={'status','image_prepare','image_remove','start','stop','remove','logs','exec','network_apply','network_status','prune'}
+CONTAINER_OPERATIONS={'paas_status','paas_deploy','paas_scale','paas_restart','paas_delete','paas_logs','paas_get','status','image_prepare','image_remove','start','stop','remove','logs','exec','network_apply','network_status','prune'}
 # Reading containers of a stopped VM must not boot it: the stop ended them all.
 # A drawing edit or a look at a stopped VM never boots it: the next container start applies the network.
-CONTAINER_PASSIVE={'status','logs','stop','network_apply','network_status','prune'}
+CONTAINER_PASSIVE={'paas_status','paas_logs','paas_get','status','logs','stop','network_apply','network_status','prune'}
 
 
 def _cgroup_values(path):
@@ -506,7 +508,7 @@ def metrics_request(canvas_id, payload):
 
 
 def container_request(canvas_id, payload):
-    if not isinstance(payload,dict) or payload.get('operation') not in CONTAINER_OPERATIONS or len(json.dumps(payload).encode())>200000:
+    if not isinstance(payload,dict) or payload.get('operation') not in CONTAINER_OPERATIONS or len(json.dumps(payload).encode())>700000:
         raise ValueError('Invalid container request')
     with guard:container_lock=locks.setdefault(canvas_id,threading.Lock())
     directory=CANVASES/str(canvas_id)
@@ -517,7 +519,7 @@ def container_request(canvas_id, payload):
         path=directory/'vsock'
     elif payload['operation'] in CONTAINER_PASSIVE:
         operation=payload['operation']
-        if operation=='status':return {'vm':'stopped','containers':{},'images':{},**({'network':{}} if payload.get('network') else {})}
+        if operation=='status':return {'vm':'stopped','containers':{},'images':{},'languages':settings(canvas_id)['languages'],**({'network':{}} if payload.get('network') else {})}
         if operation=='prune':return {'vm':'stopped','stopped':[]}
         if operation=='network_apply':return {'vm':'stopped','applied':False}
         if operation=='network_status':return {'vm':'stopped','object':payload.get('object'),'present':False}
@@ -531,7 +533,10 @@ def container_request(canvas_id, payload):
         if payload['operation'] not in CONTAINER_PASSIVE:
             last_used[canvas_id]=time.monotonic()
     result=exchange(path,payload,response_timeout=40,port=5004)
-    if isinstance(result,dict) and 'error' not in result:result['vm']='running'
+    if isinstance(result,dict) and 'error' not in result:
+        result['vm']='running'
+        # Code built into an image uses the same engines and options as code run in the VM.
+        if payload['operation']=='status':result['languages']=settings(canvas_id)['languages']
     return result
 
 

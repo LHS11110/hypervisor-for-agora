@@ -42,6 +42,10 @@ cleanup() {
     [[ ! -f "$BACKUP/manager.py" ]] || install -m 0644 "$BACKUP/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
     [[ ! -f "$BACKUP/runtime_options.py" ]] || install -m 0644 "$BACKUP/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
     [[ ! -f "$BACKUP/agora-runtime@.service" ]] || install -m 0644 "$BACKUP/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
+    if [[ -f "$BACKUP/agent-update.py" && -d "$BACKUP/agent" ]]; then
+      cp -a "$BACKUP/agent/." /usr/local/lib/agora-hypervisor/guest/
+      install -m 0644 "$BACKUP/agent-update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
+    fi
     systemctl daemon-reload
     [[ ! -f "$BACKUP/vmlinuz" ]] || cp "$BACKUP/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/vmlinuz
     systemctl start agora-runtime-manager.service
@@ -90,6 +94,14 @@ mv "$NEW/base.raw" "$STATE/base.raw"
 cp "$NEW/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/vmlinuz
 cp "$NEW/vmlinuz" "$STATE/vmlinuz"
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# Keep the lazy guest updater in sync with the upgraded image and manager.
+AGENT=/usr/local/lib/agora-hypervisor/guest
+cp -a "$AGENT" "$BACKUP/agent"
+cp /usr/local/lib/agora-hypervisor/runtime-agent-update.py "$BACKUP/agent-update.py"
+for file in runner.py terminal.py accounts.py notebook.py notebook_worker.py proof_notebook.py package_manager.py workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py artifact_worker.py lean_worker.py runtime_options.py; do
+  install -m 0644 "$ROOT/runtime/guest/$file" "$AGENT/$file"
+done
+install -m 0644 "$ROOT/runtime/agent_update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
 install -m 0644 "$ROOT/runtime/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
 install -m 0644 "$ROOT/runtime/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
 install -m 0644 "$ROOT/runtime/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service

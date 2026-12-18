@@ -35,6 +35,7 @@ def _sibling(name, module):
     return loaded
 
 
+paas = _sibling('paas.py', 'agora_paas')
 fabric = _sibling('fabric.py', 'agora_fabric')
 
 PORT = 5004
@@ -43,6 +44,8 @@ OBJECT_LABEL = 'agora.object'
 CONFIG_LABEL = 'agora.config'
 IMAGE_LABEL = 'agora.image'
 NETWORK_LABEL = 'agora.network'
+# The canvas object an image was built for: its next build replaces the image.
+OWNER_LABEL = 'agora.owner'
 CGROUP = Path('/sys/fs/cgroup/agora-containers')
 ENGINE_GROUP = CGROUP / 'engine'
 # Build steps run in this leaf: a cgroup with enabled controllers cannot hold processes.
@@ -50,10 +53,15 @@ BUILD_GROUP = CGROUP / 'build'
 WORK = Path('/var/lib/agora-containers')
 MODULE = Path('/runtime-modules/overlay.ko')
 USERNS = 'auto:size=65536'
-MAX_LINE = 200000
+MAX_LINE = 700000
 MAX_OUTPUT = 65536
 MAX_JOB_LOG = 4096
 MAX_DOCKERFILE = 65536
+# Files a Dockerfile copies: code objects of the canvas and what runs them in order.
+MAX_FILES = 80
+MAX_FILE_BYTES = 384 * 1024
+MAX_STAGES = 4
+MAX_ERROR = 1600
 MAX_COMMAND = 4096
 MAX_ENV = 32
 MAX_ENV_VALUE = 1024
@@ -73,7 +81,7 @@ DISK_FULL = 'VM 디스크 공간이 부족합니다. 실행 환경 설정에서 
 SETTLE_TIMEOUT = 20
 # States in which a container is in use: it keeps its VM on.
 LIVE_STATES = {'running', 'paused', 'restarting', 'stopping'}
-OPERATIONS = {'status', 'image_prepare', 'image_remove', 'start', 'stop', 'remove', 'logs', 'exec', 'network_apply', 'network_status', 'activity', 'prune'}
+OPERATIONS = paas.OPS | {'status', 'image_prepare', 'image_remove', 'start', 'stop', 'remove', 'logs', 'exec', 'network_apply', 'network_status', 'activity', 'prune'}
 OBJECT_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
 ENV_KEY = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 DOCKERFILE_REPOSITORY = 'localhost/agora-dockerfile'
@@ -118,17 +126,56 @@ def normalize_reference(value):
     return reference
 
 
-def dockerfile_reference(dockerfile):
-    """Built images are content addressed: an edited Dockerfile is a new image."""
-    return f'{DOCKERFILE_REPOSITORY}:{hashlib.sha256(dockerfile.encode()).hexdigest()[:40]}'
+def dockerfile_reference(dockerfile, files=None):
+    """Built images are content addressed: an edited Dockerfile or file is a new image."""
+    text = dockerfile
+    if files:
+        # The browser computes the same (dockerBuild.js buildDigestText).
+        def part(value):
+            return f'{len(value.encode())}:{value}'
+        text = '\n'.join(['files', part(dockerfile), *(part(value) for path in sorted(files) for value in (path, files[path]))])
+    return f'{DOCKERFILE_REPOSITORY}:{hashlib.sha256(text.encode()).hexdigest()[:40]}'
+
+
+def build_files(raw):
+    """Relative paths and texts a Dockerfile can copy."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > MAX_FILES:
+        raise ValueError(f'빌드 파일은 {MAX_FILES}개까지 넣을 수 있습니다.')
+    size = 0
+    for path, text in raw.items():
+        parts = path.split('/')
+        if (len(path) > 200 or len(parts) > 8 or path == 'Dockerfile' or path.startswith('.dockerignore')
+                or any(not part or part in ('.', '..') or len(part.encode()) > 255 for part in parts)
+                or any(ord(char) < 32 or ord(char) > 0xffff or char in '\\\x7f' for char in path)):
+            raise ValueError(f'빌드 파일 이름을 확인하세요: {path[:80]}')
+        if not isinstance(text, str) or '\0' in text:
+            raise ValueError(f'빌드 파일은 텍스트여야 합니다: {path[:80]}')
+        size += len(text.encode())
+    if size > MAX_FILE_BYTES:
+        raise ValueError('빌드 파일은 모두 합쳐 384KB 이하여야 합니다.')
+    for path in raw:
+        if any(other.startswith(path + '/') for other in raw):
+            raise ValueError(f'빌드 파일 이름을 확인하세요: {path[:80]}')
+    return dict(raw)
+
+
+def build_stages(raw):
+    """Images a Dockerfile starts from that are themselves built here (compilers, packages)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_STAGES or any(not isinstance(stage, dict) or set(stage) - {'dockerfile', 'files'} for stage in raw):
+        raise ValueError('이미지 설정을 확인하세요.')
+    return [image_spec({**stage, 'source': 'dockerfile'}) for stage in raw]
 
 
 def image_spec(raw):
-    if not isinstance(raw, dict) or set(raw) - {'source', 'reference', 'dockerfile'}:
+    if not isinstance(raw, dict) or set(raw) - {'source', 'reference', 'dockerfile', 'files', 'requires', 'owner'}:
         raise ValueError('이미지 설정을 확인하세요.')
     source = raw.get('source')
     if source == 'registry':
-        if 'dockerfile' in raw:
+        if set(raw) - {'source', 'reference'}:
             raise ValueError('이미지 설정을 확인하세요.')
         reference = normalize_reference(raw.get('reference'))
         if reference.startswith(DOCKERFILE_REPOSITORY + ':'):
@@ -140,7 +187,11 @@ def image_spec(raw):
             raise ValueError('Dockerfile은 64KB 이하로 입력하세요.')
         if not re.search(r'^\s*FROM\s+\S', dockerfile, re.IGNORECASE | re.MULTILINE):
             raise ValueError('Dockerfile에는 FROM 명령이 필요합니다.')
-        return {'source': source, 'reference': dockerfile_reference(dockerfile), 'dockerfile': dockerfile}
+        files = build_files(raw.get('files'))
+        spec = {'source': source, 'reference': dockerfile_reference(dockerfile, files), 'dockerfile': dockerfile, 'files': files, 'requires': build_stages(raw.get('requires'))}
+        if raw.get('owner') is not None:
+            spec['owner'] = object_id(raw['owner'])
+        return spec
     raise ValueError('이미지 방식은 registry 또는 dockerfile이어야 합니다.')
 
 
@@ -236,6 +287,16 @@ def _failure(result, fallback):
     return _reason(result.stderr or result.stdout or '', fallback)
 
 
+def _build_reason(log):
+    """Why a build failed: what its last step printed (a compiler's messages), not only that it did."""
+    lines = [line.rstrip() for line in log.splitlines() if line.strip()]
+    if _reason(log) == DISK_FULL:
+        return DISK_FULL
+    steps = [index for index, line in enumerate(lines) if re.match(r'(?:\[\d+/\d+\] )?STEP \d+/\d+: ', line)]
+    printed = [line for line in lines[steps[-1] + 1 if steps else 0:] if not line.lower().startswith('error:')]
+    return '\n'.join(printed)[-(MAX_ERROR - 100):].strip() if printed else _reason(log)
+
+
 def _explain(message, result, fallback):
     reason = _failure(result, fallback)
     return reason if reason == DISK_FULL else f'{message} {reason}'.strip()
@@ -303,6 +364,7 @@ class Job:
 
 class ContainerService:
     def __init__(self, engine='podman', limits=None, network=None):
+        self.paas = paas.Platform(normalize_reference)
         self.engine = engine
         self.fabric = network or fabric.Fabric()
         self.limits = limits or _resource_limits()
@@ -431,7 +493,7 @@ class ContainerService:
                     work(job)
                 job.set('cancelled' if job.cancelled else 'done')
             except JobFailed as error:
-                job.error = str(error)[:600]
+                job.error = str(error)[:MAX_ERROR]
                 job.set('cancelled' if job.cancelled else 'error')
             except EngineMissing:
                 job.error = '이 VM에는 컨테이너 엔진이 없습니다. 운영자가 게스트 이미지를 업그레이드해야 합니다.'
@@ -490,6 +552,10 @@ class ContainerService:
         with self._hold(job, lock):
             if self.image(reference):
                 return
+            # Its stages are part of obtaining it.
+            job.fetching = job.fetching or reference
+            for stage in spec.get('requires', ()):
+                self.ensure_image(job, {**stage, 'owner': spec.get('owner')})
             self._fetch(job, spec)
 
     @staticmethod
@@ -501,23 +567,32 @@ class ContainerService:
 
     def _fetch(self, job, spec):
         reference = spec['reference']
-        job.fetching = reference
         with self._hold(job, self.slots):
             if spec['source'] == 'dockerfile':
                 job.set('building')
                 # Layers committed inside a user namespace cannot be stacked under another
                 # namespace at run time; one squashed layer can, and RUN never is VM root.
                 context = Path(tempfile.mkdtemp(prefix='build-', dir=WORK if WORK.is_dir() else None))
+                # Outside the files' folder, so that `COPY .` takes only what was given.
+                files = context / 'files'
+                labels = ['--label', f"{OWNER_LABEL}={spec['owner']}"] if spec.get('owner') else []
                 try:
                     (context / 'Dockerfile').write_text(spec['dockerfile'])
+                    files.mkdir()
+                    for path, text in spec.get('files', {}).items():
+                        (files / path).parent.mkdir(parents=True, exist_ok=True)
+                        (files / path).write_text(text)
                     memory = int(self.limits['workerMemoryMiB'])
                     code = self.stream(job, ['build', '--network=host', f'--userns={USERNS}', '--cgroup-parent=/agora-containers/build',
-                                             f'--memory={memory}m', '--squash-all', '--pull=missing', '--force-rm',
-                                             '-t', reference, '-f', str(context / 'Dockerfile'), str(context)], BUILD_TIMEOUT)
+                                             f'--memory={memory}m', '--squash-all', '--pull=missing', '--force-rm', *labels,
+                                             '-t', reference, '-f', str(context / 'Dockerfile'), str(files)], BUILD_TIMEOUT)
                 finally:
                     shutil.rmtree(context, ignore_errors=True)
                 if code:
-                    raise self._failed(job, '이미지 빌드에 실패했습니다.')
+                    if job.cancelled:
+                        raise JobFailed('취소되었습니다.')
+                    reason = _build_reason(job.log)
+                    raise JobFailed(reason if reason == DISK_FULL else f'이미지 빌드에 실패했습니다.\n{reason}'.strip())
             else:
                 if reference.startswith('localhost/'):
                     raise JobFailed('이 VM에 없는 로컬 이미지입니다.')
@@ -525,6 +600,16 @@ class ContainerService:
                 code = self.stream(job, ['pull', reference], PULL_TIMEOUT)
                 if code:
                     raise self._failed(job, '이미지를 내려받지 못했습니다.')
+
+    def _replace(self, spec):
+        """Removes what was built for the same object before, unless a container still uses it."""
+        if not spec.get('owner'):
+            return
+        wanted = {spec['reference'], *(stage['reference'] for stage in spec['requires'])}
+        listed = self.run('images', '--format', '{{.Repository}}:{{.Tag}}', '--filter', f"label={OWNER_LABEL}={spec['owner']}", timeout=30)
+        for name in set(listed.stdout.split()) - wanted if not listed.returncode else ():
+            if name.startswith(DOCKERFILE_REPOSITORY + ':'):
+                self.run('rmi', name, timeout=120)
 
     def create_args(self, identifier, reference, config, command, env, network='host', entrypoint=()):
         memory = max(128, int(self.limits['workerMemoryMiB']) // 2)
@@ -598,12 +683,19 @@ class ContainerService:
             if listed.returncode or listed.stdout.strip().lower() != 'created':
                 break
             time.sleep(.25)
+        # The container that held the previous build was replaced by this one.
+        self._replace(spec)
 
     # --- operations -------------------------------------------------------
     def handle(self, request):
         if not isinstance(request, dict) or request.get('operation') not in OPERATIONS:
             raise ValueError('지원하지 않는 컨테이너 요청입니다.')
         operation = request['operation']
+        if operation in paas.OPS:
+            object_id(request.get('container'))
+            if set(request) - {'operation', 'container', 'spec'} or not isinstance(request.get('spec', {}), dict):
+                raise ValueError('앱 요청을 확인하세요.')
+            return self.paas.handle(request)
         allowed = {
             'status': {'containers', 'images', 'network'},
             'image_prepare': {'image'},
@@ -666,6 +758,7 @@ class ContainerService:
         result = {'containers': containers, 'images': images, 'engine': True}
         # Running without having been asked about: perhaps their objects were deleted.
         unlisted = [key for key, state in known.items() if key not in containers and state['status'] in LIVE_STATES]
+        unlisted.extend(list(self.paas.owners.values()))
         if unlisted:
             result['unlisted'] = unlisted[:MAX_IDS]
         if request.get('network'):
@@ -680,7 +773,7 @@ class ContainerService:
             live = sum(1 for state in self.containers().values() if state['status'] in LIVE_STATES)
         except EngineMissing:
             live = 0
-        return {'running': live, 'jobs': jobs}
+        return {'running': live + self.paas.activity(), 'jobs': jobs}
 
     def op_prune(self, request):
         """Stops containers whose objects were deleted from the canvas; their files stay, so undoing works."""
@@ -688,6 +781,7 @@ class ContainerService:
         if not isinstance(identifiers, list) or len(identifiers) > MAX_IDS:
             raise ValueError('컨테이너 목록을 확인하세요.')
         gone = {object_id(value) for value in identifiers}
+        self.paas.prune(gone)
         for key in gone:
             self._cancel('container', key)
         for key in gone:
@@ -707,7 +801,11 @@ class ContainerService:
         if found:
             return {'status': 'ready', 'reference': spec['reference'], 'id': found.get('Id', ''), 'size': found.get('Size', 0)}
         self._settle('image', spec['reference'])
-        job = self._launch('image', spec['reference'], lambda job: self.ensure_image(job, spec))
+
+        def work(job):
+            self.ensure_image(job, spec)
+            self._replace(spec)
+        job = self._launch('image', spec['reference'], work)
         return {'status': 'missing', 'reference': spec['reference'], 'job': job.view()}
 
     def op_image_remove(self, request):
@@ -723,6 +821,9 @@ class ContainerService:
             if 'in use' in text or 'used by' in text or 'container' in text.lower():
                 raise ValueError('이 이미지를 사용하는 컨테이너가 있습니다. 컨테이너를 먼저 삭제하세요.')
             raise OSError(_failure(result, 'image remove failed'))
+        # Compilers and packages it was built with; another build makes them again if it needs them.
+        for stage in spec.get('requires', ()):
+            self.run('rmi', stage['reference'], timeout=120)
         return {'removed': True, 'reference': spec['reference']}
 
     def op_start(self, request):
@@ -819,8 +920,9 @@ class ContainerService:
                 pass
         # The VM disk keeps /run across idle stops; stale engine state would
         # report containers of the previous boot as still running.
-        for path in ('/run/containers', '/run/libpod', '/run/crun'):
+        for path in ('/run/containers', '/run/libpod', '/run/crun', '/run/docker', '/run/agora-docker', '/run/containerd'):
             shutil.rmtree(path, ignore_errors=True)
+        Path('/run/docker.pid').unlink(missing_ok=True)
         WORK.mkdir(mode=0o700, parents=True, exist_ok=True)
         # What a pull or build was writing when the VM stopped.
         for left in [*WORK.glob('tmp-*'), *WORK.glob('build-*'), *Path('/var/tmp').glob('container_images_storage*')]:

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Standard hosted runners are free for public repositories only.
+# Skip jobs if visibility changes or the event omits it.
+jobs:
+  runtime:
+    name: Image verification and runtime unit tests
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build guest workspace bundle from locked dependencies
+        working-directory: runtime/workspace
+        run: |
+          npm exec --yes --package=pnpm@10.32.1 -- pnpm install --frozen-lockfile
+          npm run build
+      - run: python3 -I tests/test_image_verification.py
+      - run: python3 -m unittest discover -s runtime/tests

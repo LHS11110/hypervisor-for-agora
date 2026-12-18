@@ -10,6 +10,23 @@ spec.loader.exec_module(manager)
 
 
 class ManagerTests(unittest.TestCase):
+    def test_paas_uses_guest_disk_floor_and_only_mutations_start_a_vm(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=Path(root)
+            with (state/'base.raw').open('wb') as base:
+                base.truncate(12*1024**3)
+            with patch.object(manager,'STATE',state),patch.object(manager,'CANVASES',state/'canvases'),patch.object(manager,'running',return_value=False),patch.object(manager,'prepare') as prepare,patch.object(manager,'exchange') as exchange:
+                self.assertEqual(manager.settings(7)['diskGiB'],12)
+                self.assertEqual(manager.settings(7)['diskSizesGiB'],[12,24])
+                for op in ('paas_status','paas_logs','paas_get'):
+                    self.assertEqual(manager.container_request(7,{'operation':op,'container':'app'})['vm'],'stopped')
+                prepare.assert_not_called()
+                exchange.return_value={'busy': True}
+                body={'operation':'paas_deploy','container':'app','spec':{}}
+                manager.container_request(7,body)
+                prepare.assert_called_once_with(7)
+                exchange.assert_called_once_with(prepare.return_value,body,response_timeout=40,port=5004)
+
     def test_container_requests_route_to_the_guest_container_service(self):
         with tempfile.TemporaryDirectory() as root:
             state=Path(root)
@@ -18,7 +35,7 @@ class ManagerTests(unittest.TestCase):
                 status={'canvasId':7,'action':'container','request':{'operation':'status','containers':['a'],'images':[]}}
                 with patch.object(manager,'running',return_value=False),patch.object(manager,'prepare') as prepare,patch.object(manager,'exchange') as exchange:
                     # A stopped VM already ended its containers: reading them must not boot it.
-                    self.assertEqual(manager.execute(status),{'vm':'stopped','containers':{},'images':{}})
+                    self.assertEqual(manager.execute(status),{'vm':'stopped','containers':{},'images':{},'languages':manager.options.defaults()})
                     self.assertTrue(manager.execute({**status,'request':{'operation':'stop','container':'a'}})['stopped'])
                     # Network edits wait for the next container start instead of booting the VM.
                     self.assertEqual(manager.execute({**status,'request':{'operation':'network_apply','topology':{},'basis':3}}),{'vm':'stopped','applied':False})
@@ -35,7 +52,7 @@ class ManagerTests(unittest.TestCase):
                     self.assertEqual(manager.execute(status),{'error':'CONTAINER_AGENT_UPGRADE_REQUIRED'});exchange.assert_not_called()
                     (state/'canvases'/'7'/'agent-version').write_text('new');exchange.return_value={'containers':{},'images':{}}
                     self.assertEqual(manager.execute(status)['vm'],'running')
-                for bad in ({'operation':'privileged'},[],{'operation':'status','data':'x'*200001}):
+                for bad in ({'operation':'privileged'},[],{'operation':'status','data':'x'*700001}):
                     with self.assertRaises(ValueError):manager.execute({**status,'request':bad})
 
     def test_rejects_invalid_canvas_and_language_before_starting_a_vm(self):
