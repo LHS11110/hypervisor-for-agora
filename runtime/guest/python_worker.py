@@ -10,10 +10,24 @@ control = socket.socket(fileno=int(sys.argv[1]))
 namespace = {'__name__': '__main__', '__file__': '/workspace/blueprint.py'}
 reader = control.makefile('rb')
 original_stdin = sys.stdin
+replaced = {}  # What the variables of the previous run replaced (None: nothing).
+
+
+def set_variables(variables):
+    for name, before in replaced.items():
+        if before is None: os.environ.pop(name, None)
+        else: os.environ[name] = before
+    replaced.clear()
+    for name, value in variables.items():
+        replaced[name] = os.environ.get(name)
+        os.environ[name] = value
+
+
 for line in reader:
     status = 0
     try:
         request = json.loads(line)
+        set_variables(request.get('env') or {})
         source = '/proc/self/fd/' + os.environ['AGORA_STDIN_FD'] if request.get('stdinProvided') and 'AGORA_STDIN_FD' in os.environ else '/dev/null'
         source_fd = os.open(source, os.O_RDONLY)
         os.dup2(source_fd, 0)

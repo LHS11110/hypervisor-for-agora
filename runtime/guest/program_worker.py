@@ -23,7 +23,7 @@ for line in control.makefile('rb'):
   else:status=0
   if status==0:
    source='/proc/self/fd/'+os.environ['AGORA_STDIN_FD'] if request.get('stdinProvided') and 'AGORA_STDIN_FD' in os.environ else '/dev/null'
-   with open(source,'rb') as input_stream:status=subprocess.run([str(binary)],stdin=input_stream).returncode
+   with open(source,'rb') as input_stream:status=subprocess.run([str(binary)],stdin=input_stream,env={**os.environ,**(request.get('env') or {})}).returncode
  except BaseException:
   traceback.print_exc();status=1
  sys.stdout.flush();sys.stderr.flush()

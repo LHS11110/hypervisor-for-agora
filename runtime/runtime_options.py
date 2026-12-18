@@ -163,3 +163,21 @@ def python_environment(engine, environment):
  result['LD_LIBRARY_PATH']=':'.join([str(Path(binary).parent.parent/'lib'),*paths(result.get('LD_LIBRARY_PATH',''),libraries)])
  result['PIP_TARGET']=package;result['AGORA_PYTHON_ENGINE']=engine
  return result
+
+# Variables of the frames around a code object. The names the workers themselves
+# depend on stay theirs; the rest of the environment belongs to the code.
+ENV_COUNT=64
+ENV_BYTES=16384
+ENV_RESERVED=frozenset(('PATH','HOME','TMPDIR','PYTHONPATH','PYTHONHOME','PIP_TARGET','LD_LIBRARY_PATH','LD_PRELOAD',
+                        'BASHOPTS','SHELLOPTS','BASH_ENV','EUID','UID','PPID','IFS','_'))
+
+
+def environment(value):
+ """The variables of one run, validated: {name: value}."""
+ if value is None:return {}
+ if not isinstance(value,dict) or len(value)>ENV_COUNT:raise ValueError('Invalid environment variables')
+ for name,text in value.items():
+  if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}',name) or name in ENV_RESERVED or name.startswith('AGORA_') or not isinstance(text,str) or '\0' in text:
+   raise ValueError('Invalid environment variables')
+ if sum(len(name)+len(text.encode())for name,text in value.items())>ENV_BYTES:raise ValueError('Environment variables are too large')
+ return dict(value)

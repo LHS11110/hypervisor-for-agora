@@ -16,8 +16,8 @@ def tool(name='lean'):
  if found:return found
  raise FileNotFoundError('Lean 4 실행 도구가 이 VM에 설치되어 있지 않습니다. VM 증명 도구 구성을 확인해주세요.')
 
-def environment():
- return {**os.environ,'PATH':f'{LEAN}/bin:'+os.environ.get('PATH','/usr/bin:/bin')}
+def environment(variables=None):
+ return {**os.environ,**(variables or {}),'PATH':f'{LEAN}/bin:'+os.environ.get('PATH','/usr/bin:/bin')}
 
 def runs_main(code,config):
  return config['entry']=='run' or (config['entry']=='auto' and bool(MAIN.search(code)))
@@ -25,9 +25,9 @@ def runs_main(code,config):
 def option_flags(config):
  return ['-D',f"maxHeartbeats={config['maxHeartbeats']}"]
 
-def stream(command,cwd,stdin):
+def stream(command,cwd,stdin,variables=None):
  """Run `command`, forwarding its output as it comes; returns (exit code, output)."""
- process=subprocess.Popen(command,cwd=cwd,env=environment(),stdin=stdin,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+ process=subprocess.Popen(command,cwd=cwd,env=environment(variables),stdin=stdin,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
  seen=bytearray()
  with process.stdout:
   for chunk in iter(lambda:process.stdout.read1(8192),b''):
@@ -47,9 +47,9 @@ def handle(config,request):
   Path(directory,'Main.lean').write_text(code)
   if runs_main(code,config):
    source='/proc/self/fd/'+os.environ['AGORA_STDIN_FD'] if request.get('stdinProvided') and 'AGORA_STDIN_FD' in os.environ else '/dev/null'
-   with open(source,'rb') as stdin:status,_=stream([tool(),*option_flags(config),'--run','Main.lean'],directory,stdin)
+   with open(source,'rb') as stdin:status,_=stream([tool(),*option_flags(config),'--run','Main.lean'],directory,stdin,request.get('env'))
    return status
-  status,output=stream([tool(),*option_flags(config),'Main.lean'],directory,subprocess.DEVNULL)
+  status,output=stream([tool(),*option_flags(config),'Main.lean'],directory,subprocess.DEVNULL,request.get('env'))
   if output and not output.endswith('\n'):print()
   print(summary(status,output),flush=True)
   return status

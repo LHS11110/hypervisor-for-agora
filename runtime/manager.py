@@ -130,7 +130,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','paas.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','runtime_options.py')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','paas.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','python_worker.py','javascript_worker.cjs','program_worker.py','runtime_options.py')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 
@@ -552,13 +552,14 @@ def execute(request, on_output=None):
             'disk_set':{'canvasId','action','sizeGiB','revision'},
             'lifetime_set':{'canvasId','action','lifetime','revision'},
             'settings_get':{'canvasId','action'},'settings_set':{'canvasId','action','language','config','revision'}}
-    optional = {'stdin', 'stream'} if action == 'execute' else ({'isAdmin', 'nickname', 'account'} if action in ('terminal', 'terminal_account') else set())
+    optional = {'stdin', 'stream', 'env'} if action == 'execute' else ({'isAdmin', 'nickname', 'account'} if action in ('terminal', 'terminal_account') else set())
     if action not in shapes or set(request) - optional != shapes[action]: raise ValueError('Invalid request')
     if action=='notebook':
         import re
         if request['operation'] not in ('prepare','execute','reset') or not isinstance(request['notebook'],str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',request['notebook']) or not isinstance(request['code'],str) or len(request['code'].encode())>65536:raise ValueError('Invalid notebook request')
     if action in ('execute','build'):
         if 'stdin' in request and (not isinstance(request['stdin'],str) or len(request['stdin'].encode())>65536): raise ValueError('Invalid stdin')
+        variables=options.environment(request.get('env'))
         language,code=request['language'],request['code']
         if language not in options.CATALOG or not isinstance(code,str) or len(code.encode())>65536: raise ValueError('Invalid code')
     elif action=='settings_set':
@@ -732,6 +733,12 @@ def execute(request, on_output=None):
         if action=='reset' and not running(f'agora-runtime@{canvas_id}.service'): return {'reset':True}
         payload={'action':'reset'} if action=='reset' else {'language':language,'code':code,'runtime':settings(canvas_id)['languages'][language]}
         if action=='execute' and 'stdin' in request:payload['stdin']=request['stdin']
+        if action=='execute' and variables:
+            directory=CANVASES/str(canvas_id);version=agent_version();marker=directory/'agent-version'
+            # An older guest agent refuses the variables. Restarting it here would end running containers and terminals.
+            if running(f'agora-runtime@{canvas_id}.service') and version and (not marker.exists() or marker.read_text()!=version):
+                return {'exitCode':1,'output':'환경 변수를 쓰려면 실행 VM을 한 번 다시 시작해야 합니다. 터미널 객체를 열면 새 버전으로 다시 시작되며 파일은 유지됩니다.','timedOut':False,'truncated':False,'environmentReset':False}
+            payload['env']=variables
         if action=='execute' and language=='bash':payload['pythonRuntime']=settings(canvas_id)['languages']['python']
         if action=='build':payload['action']='build'
         if stream:

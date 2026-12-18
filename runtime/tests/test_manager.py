@@ -72,6 +72,23 @@ class ManagerTests(unittest.TestCase):
             manager.execute({'canvasId':123,'language':'python','code':'input()','stdin':'one\ntwo\n'})
             self.assertEqual(exchange.call_args.args[1]['stdin'],'one\ntwo\n')
 
+    def test_variables_reach_the_guest_and_an_older_agent_is_not_restarted(self):
+        request={'canvasId':123,'language':'python','code':'x'}
+        for env in ({'PATH':'/x'},{'A':1},'A=1'):
+            with patch.object(manager,'prepare') as prepare:
+                with self.assertRaises(ValueError):manager.execute({**request,'env':env})
+                prepare.assert_not_called()
+        with self.assertRaises(ValueError):manager.execute({**request,'action':'build','env':{'A':'1'}})
+        with patch.object(manager,'prepare',return_value='vsock') as prepare, patch.object(manager,'settings',return_value={'languages':{'python':{}}}), patch.object(manager,'exchange',return_value={'exitCode':0}) as exchange, patch.object(manager,'command') as command:
+            with patch.object(manager,'running',return_value=False):manager.execute({**request,'env':{'A':'1'}})
+            self.assertEqual(exchange.call_args.args[1]['env'],{'A':'1'})
+            exchange.reset_mock()
+            with patch.object(manager,'running',return_value=True), patch.object(manager,'agent_version',return_value='new'):
+                self.assertIn('환경 변수',manager.execute({**request,'env':{'A':'1'}})['output'])
+                exchange.assert_not_called();command.assert_not_called()
+                # Without variables nothing new is asked of it.
+                manager.execute({**request,'env':{}});self.assertNotIn('env',exchange.call_args.args[1])
+
     def test_build_uses_stored_configuration_and_compile_timeout(self):
         config={'executionMode':'precompiled'}
         with patch.object(manager,'prepare',return_value='vsock'), patch.object(manager,'settings',return_value={'languages':{'python':config}}), patch.object(manager,'exchange',return_value={'exitCode':0}) as exchange:

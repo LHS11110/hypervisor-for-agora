@@ -98,7 +98,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 AGENT=/usr/local/lib/agora-hypervisor/guest
 cp -a "$AGENT" "$BACKUP/agent"
 cp /usr/local/lib/agora-hypervisor/runtime-agent-update.py "$BACKUP/agent-update.py"
-for file in runner.py terminal.py accounts.py notebook.py notebook_worker.py proof_notebook.py package_manager.py workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py artifact_worker.py lean_worker.py runtime_options.py; do
+for file in runner.py terminal.py accounts.py notebook.py notebook_worker.py proof_notebook.py package_manager.py workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py artifact_worker.py lean_worker.py python_worker.py javascript_worker.cjs program_worker.py runtime_options.py; do
   install -m 0644 "$ROOT/runtime/guest/$file" "$AGENT/$file"
 done
 install -m 0644 "$ROOT/runtime/agent_update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py

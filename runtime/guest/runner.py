@@ -13,6 +13,7 @@ import json
 import os
 import resource
 import selectors
+import shlex
 import signal
 import socket
 import subprocess
@@ -26,6 +27,8 @@ _spec.loader.exec_module(options)
 
 MAX_CODE = 65536
 MAX_OUTPUT = 65536
+# Code, standard input and variables, each character escaped as \uXXXX at worst.
+MAX_REQUEST = MAX_CODE * 12 + options.ENV_BYTES * 6 + 4096
 TIMEOUT = 15
 UID = 1000
 WORKSPACE = Path('/workspace')
@@ -35,7 +38,7 @@ LANGUAGES = {'python': ('python3',), 'javascript': ('node',),
 
 
 def validate(request):
-    if not isinstance(request, dict) or not {'language', 'code'} <= set(request) or set(request) - {'language', 'code', 'runtime', 'pythonRuntime', 'stdin', 'action'}:
+    if not isinstance(request, dict) or not {'language', 'code'} <= set(request) or set(request) - {'language', 'code', 'runtime', 'pythonRuntime', 'stdin', 'env', 'action'}:
         raise ValueError('Expected language and code')
     if request.get('action','execute') not in ('execute','build'): raise ValueError('Invalid action')
     language, code = request['language'], request['code']
@@ -43,6 +46,7 @@ def validate(request):
         raise ValueError('Unsupported language or code too large')
     if 'stdin' in request and (not isinstance(request['stdin'], str) or len(request['stdin'].encode()) > 65536):
         raise ValueError('Invalid stdin')
+    options.environment(request.get('env'))
     options.normalize(language, request.get('runtime'))
     if 'pythonRuntime' in request:
         if language!='bash':raise ValueError('Python tool configuration is only allowed for Shell')
@@ -69,6 +73,8 @@ def _restrict(group):
 kernels = {}
 kernel_configs = {}
 kernel_inputs = {}
+# The variables each running kernel was started with or given last.
+kernel_variables = {}
 notebooks = None
 
 
@@ -77,6 +83,7 @@ def stop_kernel(language):
     if input_fd is not None: os.close(input_fd)
     entry = kernels.pop(language, None)
     kernel_configs.pop(language, None)
+    kernel_variables.pop(language, None)
     group = CGROUP / language
     if group.exists():
         (group / 'cgroup.freeze').write_text('0')
@@ -155,6 +162,18 @@ def worker_command(language, config, fd, python_runtime=None):
     return command, env
 
 
+def fixed_environment(language, config):
+    """JShell and the incremental C/C++ compiler run the code in their own process, whose
+    environment cannot change afterwards. Every other worker takes new variables per run."""
+    return config['executionMode'] != 'precompiled' and (language == 'java' or (language in ('c', 'cpp') and config['engine'] != 'gcc14'))
+
+
+def shell_variables(before, variables, base):
+    """Shell code that replaces the variables of the previous run with those of this one."""
+    lines = [f'export {name}={shlex.quote(base[name])}' if name in base else f'unset {name}' for name in before if name not in variables]
+    return ''.join(line + '\n' for line in lines + [f'export {name}={shlex.quote(text)}' for name, text in variables.items()])
+
+
 def resource_limits():
     # Only the host can set the boot command line; code objects cannot raise limits.
     profile=options.DEFAULT_RESOURCE_TEMPLATE
@@ -172,9 +191,11 @@ def ensure_job_cgroup():
         (CGROUP / 'cpu.max').write_text(f"{limits['vcpus'] * 100000} 100000")
 
 
-def kernel(language, config=None, python_runtime=None):
+def kernel(language, config=None, python_runtime=None, variables=None):
     config = options.normalize(language, config)
-    if language in kernels and kernel_configs.get(language) == config:
+    variables = variables or {}
+    fixed = fixed_environment(language, config)
+    if language in kernels and kernel_configs.get(language) == config and (not fixed or kernel_variables.get(language, {}) == variables):
         return kernels[language]
     if language in kernels: stop_kernel(language)
     ensure_job_cgroup()
@@ -183,6 +204,7 @@ def kernel(language, config=None, python_runtime=None):
     parent, child = socket.socketpair()
     fd = str(child.fileno())
     command, env = worker_command(language, config, fd, python_runtime)
+    if fixed: env.update(variables)
     input_fd = os.memfd_create("agora-stdin", os.MFD_CLOEXEC)
     env["AGORA_STDIN_FD"] = str(input_fd)
     try:
@@ -197,6 +219,7 @@ def kernel(language, config=None, python_runtime=None):
         child.close()
     kernel_inputs[language] = input_fd
     kernel_configs[language] = config
+    if fixed: kernel_variables[language] = variables
     kernels[language] = (process, parent)
     return process, parent
 
@@ -246,6 +269,7 @@ def execute(request, on_output=None):
         return {'configured': True}
     language, code = validate(request)
     config=options.normalize(language,request.get('runtime'))
+    variables=options.environment(request.get('env'))
     if language=='java' and config['dependencies'] and not Path(options.java_dependency_path(config)).is_file():
         return {'exitCode':1,'output':'실행 환경에서 Java 라이브러리를 먼저 설치하세요.','timedOut':False,'truncated':False,'environmentReset':False}
     if request.get('action')=='build' and config['executionMode']!='precompiled':
@@ -265,7 +289,7 @@ def execute(request, on_output=None):
     status = 1
     selector = selectors.DefaultSelector()
     try:
-        process, control = kernel(language, request.get('runtime'), request.get('pythonRuntime'))
+        process, control = kernel(language, request.get('runtime'), request.get('pythonRuntime'), variables)
         group = CGROUP / language
         input_fd = kernel_inputs[language]
         os.ftruncate(input_fd, 0)
@@ -276,7 +300,7 @@ def execute(request, on_output=None):
         (group / 'cgroup.freeze').write_text('0')
         os.set_blocking(process.stdout.fileno(), False)
         if config['executionMode']=='precompiled':
-            payload=json.dumps({'code':code,'stdinProvided':'stdin' in request,'action':request.get('action','execute')},ensure_ascii=True).encode()+b'\n'
+            payload=json.dumps({'code':code,'stdinProvided':'stdin' in request,'action':request.get('action','execute'),'env':variables},ensure_ascii=True).encode()+b'\n'
         elif language == 'bash':
             encoded = base64.b64encode(code.encode()).decode()
             child_fd = next(fd for fd in os.listdir(f'/proc/{process.pid}/fd')
@@ -284,11 +308,13 @@ def execute(request, on_output=None):
             engine=options.normalize('python',request.get('pythonRuntime'))['engine']
             prelude=f'eval "$(/usr/local/bin/python3.12 -I /usr/local/lib/python_tool.py --environment {engine})"\n'
             input_source = f'/proc/self/fd/{input_fd}' if 'stdin' in request else '/dev/null'
+            prelude+=shell_variables(kernel_variables.get('bash',{}),variables,worker_command('bash',config,'0',request.get('pythonRuntime'))[1])
+            kernel_variables['bash']=variables
             payload = (prelude+f"eval -- \"$(printf '%s' '{encoded}' | base64 -d)\" <{input_source}\nbuiltin printf '{{\"exitCode\":%d}}\\n' \"$?\" >&{child_fd}\n").encode()
         elif language == 'java':
             payload = base64.b64encode(code.encode()) + (b' 1' if 'stdin' in request else b' 0') + b'\n'
         else:
-            payload = json.dumps({'code': code, 'stdinProvided': 'stdin' in request}, ensure_ascii=True).encode() + b'\n'
+            payload = json.dumps({'code': code, 'stdinProvided': 'stdin' in request, 'env': variables}, ensure_ascii=True).encode() + b'\n'
         control.sendall(payload)
         selector.register(process.stdout, selectors.EVENT_READ, 'output')
         selector.register(control, selectors.EVENT_READ, 'control')
@@ -406,12 +432,12 @@ def serve():
                 if peer[0] != socket.VMADDR_CID_HOST:
                     continue
                 data = bytearray()
-                while not data.endswith(b'\n') and len(data) <= MAX_CODE * 12 + 2048:
+                while not data.endswith(b'\n') and len(data) <= MAX_REQUEST:
                     part = conn.recv(4096)
                     if not part:
                         raise ValueError('Incomplete request')
                     data.extend(part)
-                if len(data) > MAX_CODE * 12 + 2048:
+                if len(data) > MAX_REQUEST:
                     raise ValueError('Request too large')
                 request = json.loads(data)
                 stream = request.pop('stream', False) if isinstance(request, dict) else False

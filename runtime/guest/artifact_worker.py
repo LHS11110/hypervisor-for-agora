@@ -59,7 +59,7 @@ def handle(language,config,request):
     if not marker.is_file():
         print('이 코드와 실행 옵션으로 먼저 사전 빌드를 수행하세요.',flush=True);return 1
     input_path='/proc/self/fd/'+os.environ['AGORA_STDIN_FD'] if request.get('stdinProvided') else '/dev/null'
-    with open(input_path,'rb') as stream:return subprocess.run(run,stdin=stream).returncode
+    with open(input_path,'rb') as stream:return subprocess.run(run,stdin=stream,env={**os.environ,**(request.get('env') or {})}).returncode
 
 if __name__=='__main__':
     control=socket.socket(fileno=int(sys.argv[1]));language=sys.argv[2];config=options.normalize(language,json.loads(sys.argv[3]))

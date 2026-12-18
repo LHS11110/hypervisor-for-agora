@@ -562,6 +562,12 @@ Code objects can also use `lean4` (runtime catalog entry `lean4`, worker `runtim
 
 Lean code objects run independently: definitions are not shared between objects. Use notebook cells for accumulated definitions. Only Lean's core libraries (Init, Std, Lean) are bundled; Mathlib is not. A check that imports `Lean` peaks around 0.5GB, which fits the smallest worker memory template (768MiB). The agent manifest now also ships `artifact_worker.py`, `lean_worker.py` and `runtime_options.py` to stopped guests. Guest test: `runtime/tests/lean_container.py`, run as UID 1000 in the guest image.
 
+### Environment variables of a run
+
+`execute` requests may carry `env`: an object of at most 64 names (`[A-Za-z_][A-Za-z0-9_]*`) with string values, 16 KiB together. The canvas sends the variables of the environment frames around a code object. They are ordinary process variables (`os.environ`, `process.env`, `getenv`, `System.getenv`, `$NAME`, `IO.getEnv`) of that run only; the next run without them sees what was there before. Names the workers depend on (`PATH`, `HOME`, `TMPDIR`, `PYTHONPATH`, `LD_LIBRARY_PATH`, `AGORA_*`, …, see `ENV_RESERVED`) are rejected.
+
+Python, JavaScript, Shell, GCC, Lean and precompiled runs keep their kernel state. JShell and the incremental Clang compiler run code in their own process, whose environment is fixed, so they restart (and lose state) when the variables change. A VM that still runs an older guest agent is not restarted for this; the request answers with an explanation instead. Test inside the guest image: `runtime/tests/environment_container.py`.
+
 ### VM lifetime
 
 How long an unused canvas VM stays on is a setting of its canvas (`lifetime` in `STATE/settings/<id>.json`, changed with the manager's `lifetime_set` action and the settings revision, never restarting the VM):
