@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Offline image upgrade. Preserve each canvas /workspace and retain rollback disks.
+# Offline image upgrade. Preserve each canvas's /workspace, terminal accounts and homes,
+# and retain rollback disks.
 set -euo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 STATE=/var/lib/agora-runtime
 NEW=${1:?Pass the directory produced by prepare-guest}
 [[ -f "$NEW/base.raw" && -f "$NEW/vmlinuz" ]] || exit 1
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 # Rollback disks live in STATE/backups. Hosts that relocated VM storage bind-mount it
 # onto the same large filesystem (scripts/relocate-runtime-storage.sh), so a full set of
@@ -81,7 +83,11 @@ ALLOCATE
   e2fsck -pf "$directory/guest.raw" || [[ $? == 1 ]]
   mount -o loop,ro,nosuid,nodev,noexec "$directory/guest.raw" "$TEMP/old"
   mount -o loop,rw,nosuid,nodev,noexec "$directory/guest.next" "$TEMP/new"
-  tar -C "$TEMP/old" -cf - workspace | tar -C "$TEMP/new" -xpf -
+  # Terminal accounts belong to a person in this canvas; files keep their numeric owners.
+  KEEP=(workspace)
+  [[ ! -d "$TEMP/old/home" || -L "$TEMP/old/home" ]] || KEEP+=(home)
+  tar -C "$TEMP/old" --numeric-owner -cf - "${KEEP[@]}" | tar -C "$TEMP/new" --numeric-owner -xpf -
+  python3 -I "$ROOT/runtime/carry_accounts.py" "$TEMP/old" "$TEMP/new"
   sync -f "$TEMP/new"
   umount "$TEMP/new"
   umount "$TEMP/old"
@@ -93,7 +99,6 @@ cp --reflink=auto --sparse=always "$STATE/base.raw" "$BACKUP/base.raw"
 mv "$NEW/base.raw" "$STATE/base.raw"
 cp "$NEW/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/vmlinuz
 cp "$NEW/vmlinuz" "$STATE/vmlinuz"
-ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # Keep the lazy guest updater in sync with the upgraded image and manager.
 AGENT=/usr/local/lib/agora-hypervisor/guest
 cp -a "$AGENT" "$BACKUP/agent"
