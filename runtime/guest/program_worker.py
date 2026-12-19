@@ -1,10 +1,10 @@
-"""Unprivileged GCC program worker; binaries are cached, process memory is per run."""
+"""Unprivileged GCC or Rust program worker; binaries are cached, process memory is per run."""
 import hashlib,json,os,socket,subprocess,sys,traceback
 from pathlib import Path
 control=socket.socket(fileno=int(sys.argv[1]))
 language=sys.argv[2]
 flags=sys.argv[3:]
-compiler='/usr/bin/g++-14' if language=='cpp' else '/usr/bin/gcc-14'
+compiler='/usr/bin/rustc' if language=='rust' else '/usr/bin/g++-14' if language=='cpp' else '/usr/bin/gcc-14'
 cache=Path('/workspace/.program-cache')/hashlib.sha256(json.dumps([language,flags]).encode()).hexdigest()
 cache.mkdir(parents=True,exist_ok=True)
 for line in control.makefile('rb'):
@@ -15,7 +15,7 @@ for line in control.makefile('rb'):
   digest=hashlib.sha256(code.encode()).hexdigest()
   binary=cache/digest
   if not binary.exists():
-   source=cache/(digest+('.cpp' if language=='cpp' else '.c'))
+   source=cache/(digest+('.rs' if language=='rust' else '.cpp' if language=='cpp' else '.c'))
    source.write_text(code)
    compiled=subprocess.run([compiler,*flags,str(source),'-o',str(binary)+'.next'],stdin=subprocess.DEVNULL)
    status=compiled.returncode

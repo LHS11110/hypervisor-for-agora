@@ -34,7 +34,7 @@ UID = 1000
 WORKSPACE = Path('/workspace')
 CGROUP = Path('/sys/fs/cgroup/agora-job')
 LANGUAGES = {'python': ('python3',), 'javascript': ('node',),
-             'bash': ('bash',), 'java': ('java',), 'c': ('gcc', '-x', 'c'), 'cpp': ('g++', '-x', 'c++'), 'lean4': ('lean',)}
+             'bash': ('bash',), 'java': ('java',), 'c': ('gcc', '-x', 'c'), 'cpp': ('g++', '-x', 'c++'), 'rust': ('rustc',), 'lean4': ('lean',)}
 
 
 def validate(request):
@@ -151,6 +151,8 @@ def worker_command(language, config, fd, python_runtime=None):
         if config['preview']: command += ['--enable-preview']
         command += ['-cp','/opt/agora/java','JavaWorker',fd,config['release'],str(config['preview']).lower()]
         if config['dependencies']:command += [options.java_dependency_path(config)]
+    elif language == 'rust':
+        command = ['/usr/local/bin/python3.12','-u','/usr/local/lib/program_worker.py',fd,language,*options.rust_flags(config)]
     elif language == 'lean4':
         env['PATH'] = options.LEAN + '/bin:' + env['PATH']
         command = ['/usr/local/bin/python3.12','-u','/usr/local/lib/lean_worker.py',fd,json.dumps(config)]

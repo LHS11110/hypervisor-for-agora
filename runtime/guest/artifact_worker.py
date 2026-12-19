@@ -11,6 +11,9 @@ def artifact_path(language,config,code):
 
 def commands(language,config,directory,code):
     d=str(directory)
+    if language=='rust':
+        source=directory/'main.rs'
+        return source,['/usr/bin/rustc',*options.rust_flags(config),str(source),'-o',d+'/program'],[d+'/program']
     if language in ('c','cpp'):
         compiler=('/usr/bin/g++-14' if language=='cpp' else '/usr/bin/gcc-14') if config['engine']=='gcc14' else '/usr/bin/clang'+('++' if language=='cpp' else '')+'-'+config['engine'][5:]
         source=directory/('source.cpp' if language=='cpp' else 'source.c')

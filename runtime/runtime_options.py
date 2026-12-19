@@ -18,6 +18,9 @@ CATALOG = {
  'python': {'label':'Python', 'engines':{'py311':engine('CPython 3.11'),'py312':engine('CPython 3.12'),'py313':engine('CPython 3.13'),'py314':engine('CPython 3.14'),'py315':engine('CPython 3.15')},
   'defaults':{'engine':'py312','optimize':'0','writeBytecode':True,'warnings':'default'},
   'fields':{'optimize':select('최적화',['0','1','2']),'writeBytecode':toggle('바이트코드 파일 저장'),'warnings':select('경고 처리',['default','error','ignore'])}},
+ 'rust': {'label':'Rust', 'engines':{'rustc':engine('rustc · 표준 라이브러리','program')},
+  'defaults':{'engine':'rustc','edition':'2021','optimization':'0','warningsAsErrors':False},
+  'fields':{'edition':select('Rust 에디션',['2018','2021','2024']),'optimization':NATIVE_FIELDS['optimization'],'warningsAsErrors':toggle('경고를 오류로 처리')}},
  'cpp': {'label':'C++', 'engines':{'clang19':engine('Clang 19 · JIT'),'clang21':engine('Clang 21 · JIT'),'gcc14':engine('GCC 14 · 프로그램 실행','program')},
   'defaults':{'engine':'clang19','standard':'c++17','optimization':'0','warnings':False,'warningsAsErrors':False,'exceptions':True,'rtti':True},
   'fields':{'standard':select('언어 표준',['c++11','c++14','c++17','c++20','c++23']),**NATIVE_FIELDS,'exceptions':toggle('예외 처리'),'rtti':toggle('런타임 타입 정보')}},
@@ -73,6 +76,10 @@ def normalize(language, config=None):
 
 def defaults(): return {language:normalize(language) for language in CATALOG}
 def catalogue(): return copy.deepcopy(CATALOG)
+
+
+def rust_flags(config):
+ return ['--crate-name','main','--edition='+config['edition'],'-C','opt-level='+config['optimization']]+(['-D','warnings'] if config['warningsAsErrors'] else [])
 
 
 def native_flags(language, config):

@@ -24,7 +24,7 @@ RUN g++ -std=c++17 /tmp/native_worker.cpp -I/usr/lib/llvm-19/include -L/usr/lib/
 FROM python:3.12-slim-trixie
 COPY --from=native-builder /usr/share/keyrings/llvm.gpg /usr/share/keyrings/llvm.gpg
 COPY --from=native-builder /etc/apt/sources.list.d/llvm.list /etc/apt/sources.list.d/llvm.list
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs gcc g++ clang-19 clang-21 libclang-cpp19 libclang-cpp21 kmod util-linux iproute2 ca-certificates maven sudo \
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs rustc gcc g++ clang-19 clang-21 libclang-cpp19 libclang-cpp21 kmod util-linux iproute2 ca-certificates maven sudo \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /workspace /sys/fs/cgroup /runtime-modules /opt/agora/java /var/lib/agora-accounts \
     && groupadd -f -g 1000 agora-workspace \

@@ -16,6 +16,11 @@ class NotebookService:
   import re
   if set(request)!={'action','operation','notebook','code','runtime'} or request['operation'] not in ('prepare','execute','reset') or not isinstance(request['notebook'],str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',request['notebook']) or not isinstance(request['code'],str) or len(request['code'].encode())>65536:raise ValueError('Invalid notebook request')
   runner=self.runner;config=runner.options.normalize('python',request['runtime']);engine=config['engine'];binary=runner.options.PYTHON[engine]
+  if request['operation']=='execute' and re.match(r'^%%rust(?:\s|$)',request['code']):
+   # Run in the same restricted VM worker as a Rust code object. Each cell is a program.
+   result=runner.execute({'language':'rust','code':request['code'].partition('\n')[2]})
+   stream={'output_type':'stream','name':'stderr' if result['exitCode'] else 'stdout','text':result['output']}
+   return {'outputs':[stream],'executionCount':None,'exitCode':result['exitCode'],'timedOut':result['timedOut'],'truncated':result['truncated']}
   env=runner.options.python_environment(engine,{'HOME':'/workspace','PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8','OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1','MPLBACKEND':'module://matplotlib_inline.backend_inline'})
   if engine=='py312' and Path('/opt/agora/notebook-py312').is_dir():env['PYTHONPATH']+=':/opt/agora/notebook-py312'
   if request['operation']=='prepare':
