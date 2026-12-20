@@ -423,6 +423,12 @@ def serve():
     spec = importlib.util.spec_from_file_location('agora_metrics', Path(__file__).with_name('metrics.py'))
     metrics = importlib.util.module_from_spec(spec); spec.loader.exec_module(metrics)
     threading.Thread(target=metrics.MetricsService(metrics.Sampler(limits=resource_limits())).serve, daemon=True).start()
+    try:
+        spec = importlib.util.spec_from_file_location('agora_desktop', Path(__file__).with_name('desktop.py'))
+        desktop = importlib.util.module_from_spec(spec); spec.loader.exec_module(desktop)
+        threading.Thread(target=desktop.DesktopService().serve, daemon=True).start()
+    except Exception as error:
+        print(f'desktop service failed to start: {error}', file=sys.stderr, flush=True)
     listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     listener.bind((socket.VMADDR_CID_ANY, 5000))
     listener.listen(8)

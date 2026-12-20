@@ -105,6 +105,29 @@ def resource_template(key):
  return copy.deepcopy(RESOURCE_TEMPLATES[key])
 
 
+VM_BACKENDS = {
+ 'cloud-hypervisor': {
+  'label': 'Cloud Hypervisor',
+  'summary': '초경량 · AI/CUDA 가능 · 원격 데스크톱 미지원',
+  'desktop': False,
+  'gpuAcceleration': False,
+  'aiCuda': True,
+ },
+ 'qemu': {
+  'label': 'QEMU + virgl',
+  'summary': '원격 데스크톱 가능 · 공유 GPU 가속 · AI/CUDA 가능',
+  'desktop': True,
+  'gpuAcceleration': True,
+  'aiCuda': True,
+ },
+}
+DEFAULT_VM_BACKEND = 'cloud-hypervisor'
+
+def vm_backend(key):
+ if not isinstance(key,str) or key not in VM_BACKENDS: raise ValueError('지원하지 않는 VM 백엔드입니다.')
+ return key
+
+
 DISK_SIZES_GIB = [6,12,24]
 DEFAULT_DISK_GIB = 6
 

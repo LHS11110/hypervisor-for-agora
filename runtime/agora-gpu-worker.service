@@ -1,0 +1,20 @@
+[Unit]
+Description=Agora shared host GPU/CUDA worker queue
+After=local-fs.target docker.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/local/lib/agora-hypervisor/gpu_worker.py
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

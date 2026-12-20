@@ -1,0 +1,67 @@
+[Unit]
+Description=Agora canvas QEMU+virgl runtime %i
+After=local-fs.target agora-runtime-network@%i.service
+BindsTo=agora-runtime-network@%i.service
+ConditionPathExists=/var/lib/agora-runtime/canvases/%i/guest.raw
+
+[Service]
+Type=exec
+User=agora-vmm
+Group=agora-vmm
+SupplementaryGroups=kvm render video
+BindPaths=/var/lib/agora-runtime/canvases/%i:/data
+BindPaths=/dev/kvm
+BindPaths=/dev/net/tun
+BindPaths=/dev/vhost-vsock
+BindPaths=/dev/dri/renderD128
+BindReadOnlyPaths=/var/lib/agora-runtime/vmlinuz:/firmware/vmlinuz
+PrivateDevices=yes
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/vhost-vsock rw
+DeviceAllow=/dev/dri/renderD128 rw
+DeviceAllow=char-nvidia rw
+DeviceAllow=char-nvidia-frontend rw
+NetworkNamespacePath=/run/netns/agora-runtime-%i
+PrivateIPC=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/data
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+UMask=0077
+LimitCORE=0
+LimitNOFILE=1024
+LimitFSIZE=25769803776
+MemoryMax=2048M
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=128
+IOWeight=10
+IOReadBandwidthMax=/var/lib/agora-runtime 52428800
+IOWriteBandwidthMax=/var/lib/agora-runtime 52428800
+IOReadIOPSMax=/var/lib/agora-runtime 1000
+IOWriteIOPSMax=/var/lib/agora-runtime 1000
+OOMPolicy=stop
+KillMode=control-group
+TimeoutStopSec=15s
+Restart=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Environment=AGORA_QEMU_CPUS=1 AGORA_QEMU_MEMORY=1024 AGORA_VM_TEMPLATE=small AGORA_QEMU_CID=100
+EnvironmentFile=-/var/lib/agora-runtime/launch/%i.env
+ExecStart=/usr/bin/qemu-system-x86_64 -name agora-vm-%i -machine q35,accel=kvm -cpu host -smp ${AGORA_QEMU_CPUS} -m ${AGORA_QEMU_MEMORY}M -kernel /firmware/vmlinuz -append "root=/dev/vda rw init=/usr/local/sbin/agora-init agora.resources=${AGORA_VM_TEMPLATE} console=null" -drive file=/data/guest.raw,format=raw,if=virtio,cache=none -netdev tap,id=net0,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=net0,mac=02:00:00:00:00:02 -device vhost-vsock-pci,guest-cid=${AGORA_QEMU_CID} -device virtio-gpu-gl-pci -display egl-headless,rendernode=/dev/dri/renderD128 -nographic -serial none -monitor none

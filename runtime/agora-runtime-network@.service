@@ -2,8 +2,8 @@
 Description=Agora canvas %i outbound network namespace
 Requires=agora-runtime-egress.service
 After=agora-runtime-egress.service
-Before=agora-runtime@%i.service
-PartOf=agora-runtime@%i.service
+Before=agora-runtime@%i.service agora-qemu-runtime@%i.service
+PartOf=agora-runtime@%i.service agora-qemu-runtime@%i.service
 
 [Service]
 Type=oneshot

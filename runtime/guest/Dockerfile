@@ -24,7 +24,7 @@ RUN g++ -std=c++17 /tmp/native_worker.cpp -I/usr/lib/llvm-19/include -L/usr/lib/
 FROM python:3.12-slim-trixie
 COPY --from=native-builder /usr/share/keyrings/llvm.gpg /usr/share/keyrings/llvm.gpg
 COPY --from=native-builder /etc/apt/sources.list.d/llvm.list /etc/apt/sources.list.d/llvm.list
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs rustc gcc g++ clang-19 clang-21 libclang-cpp19 libclang-cpp21 kmod util-linux iproute2 ca-certificates maven sudo \
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs rustc cargo gcc g++ clang-19 clang-21 libclang-cpp19 libclang-cpp21 kmod util-linux iproute2 ca-certificates maven sudo \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /workspace /sys/fs/cgroup /runtime-modules /opt/agora/java /var/lib/agora-accounts \
     && groupadd -f -g 1000 agora-workspace \
@@ -44,7 +44,7 @@ COPY --from=jdk25 /opt/java/openjdk /opt/jdk/25
 COPY --from=jdk17 /tmp/java-worker /opt/agora/java
 COPY --from=native-builder /tmp/agora-native-worker /usr/local/bin/agora-native-worker
 COPY --from=native-builder /tmp/agora-native-worker-21 /usr/local/bin/agora-native-worker-21
-COPY workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py accounts.py artifact_worker.py lean_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
+COPY workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py package_manager.py notebook.py notebook_worker.py proof_notebook.py terminal.py desktop.py accounts.py artifact_worker.py lean_worker.py cached_javascript.cjs runner.py python_worker.py javascript_worker.cjs program_worker.py java_dependencies.py python_tool.py runtime_options.py /usr/local/lib/
 RUN mv /usr/local/lib/runner.py /usr/local/lib/agora-runner.py
 # Canvas container objects: Podman (Docker-compatible) inside this VM only. Builds and
 # containers use automatic user namespaces from the `containers` subordinate range.
@@ -56,7 +56,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends docker.io docke
     && mkdir -p /etc/containers/registries.conf.d \
     && printf '[containers]\nnetns = "host"\ndefault_sysctls = []\nlog_driver = "k8s-file"\nlog_size_max = 1048576\npids_limit = 256\n\n[engine]\ncgroup_manager = "cgroupfs"\nevents_logger = "file"\nruntime = "crun"\n' > /etc/containers/containers.conf \
     && printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/50-agora.conf \
-    && mkdir -p /var/lib/containers /var/lib/agora-containers && chmod 700 /var/lib/containers /var/lib/agora-containers
+    && mkdir -p /var/lib/containers /var/lib/agora-containers /var/lib/agora-desktop && chmod 700 /var/lib/containers /var/lib/agora-containers /var/lib/agora-desktop
+# Lightweight remote desktop (Openbox + xterm via Xtigervnc). Chromium stays optional on demand.
+RUN apt-get update && apt-get install -y --no-install-recommends tigervnc-standalone-server openbox xterm dbus-x11 x11-xserver-utils \
+    && rm -rf /var/lib/apt/lists/*
 COPY init /usr/local/sbin/agora-init
 RUN chmod 0755 /usr/local/sbin/agora-init && chmod 0644 /usr/local/lib/*worker* /usr/local/lib/agora-runner.py
 

@@ -33,13 +33,16 @@ IDLE_SECONDS = 30 * 60
 # still count as the last one (a busy guest can be slow to answer).
 CONTAINER_CHECK_SECONDS = 120
 CONTAINER_CHECK_MISSES = 5
+GPU_WORKER_SOCKET = Path('/run/agora-gpu/worker.sock')
 guard = threading.Lock()
 locks = {}
 last_used = {}
 ide_leases = {}
 container_use = {}
+qemu_cids = {}
 slots = threading.BoundedSemaphore(16)
 terminal_slots = threading.BoundedSemaphore(32)
+desktop_slots = threading.BoundedSemaphore(24)
 request_slot = threading.local()
 
 
@@ -51,10 +54,90 @@ def command(*args):
     return subprocess.run(args, check=True, capture_output=True, timeout=30)
 
 
+def qemu_installed():
+    return bool(shutil.which('qemu-system-x86_64'))
+
+
+def gpu_render_device():
+    return '/dev/dri/renderD128' if Path('/dev/dri/renderD128').exists() else ''
+
+
+def vm_unit(canvas_id, backend=None):
+    chosen = backend if backend is not None else settings(canvas_id)['vmBackend']
+    return f'agora-qemu-runtime@{canvas_id}.service' if chosen == 'qemu' else f'agora-runtime@{canvas_id}.service'
+
+
+def any_running_unit(canvas_id):
+    for prefix in ('agora-qemu-runtime@', 'agora-runtime@'):
+        unit = f'{prefix}{canvas_id}.service'
+        if running(unit):
+            return unit
+    return None
+
+
+def allocate_qemu_cid(canvas_id):
+    existing = qemu_cids.get(canvas_id)
+    if existing:
+        return existing
+    used = set(qemu_cids.values())
+    for cid in range(100, 65000):
+        if cid not in used:
+            qemu_cids[canvas_id] = cid
+            return cid
+    raise Unavailable('QEMU VSOCK CID capacity reached')
+
+
+def guest_target(canvas_id):
+    if settings(canvas_id)['vmBackend'] == 'qemu':
+        env_path = STATE / 'launch' / f'{canvas_id}.env'
+        cid = qemu_cids.get(canvas_id)
+        if not cid and env_path.exists():
+            for line in env_path.read_text().splitlines():
+                if line.startswith('AGORA_QEMU_CID='):
+                    value = line.split('=', 1)[1].strip()
+                    if value.isdecimal():
+                        cid = int(value)
+                        qemu_cids[canvas_id] = cid
+                        break
+        return ('vsock', cid or allocate_qemu_cid(canvas_id))
+    return CANVASES / str(canvas_id) / 'vsock'
+
+
+def open_guest_stream(target, port, timeout=12):
+    if isinstance(target, tuple) and target[0] == 'vsock':
+        guest = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        guest.settimeout(timeout)
+        guest.connect((target[1], port))
+        return guest
+    guest = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    guest.settimeout(timeout)
+    try:
+        guest.connect(str(target))
+        guest.sendall(f'CONNECT {port}\n'.encode())
+        buf = bytearray()
+        while b'\n' not in buf:
+            if len(buf) > 1024:
+                raise OSError('Guest handshake too large')
+            chunk = guest.recv(256)
+            if not chunk:
+                raise OSError('Guest not ready')
+            buf.extend(chunk)
+        ok_line, _, _ = bytes(buf).partition(b'\n')
+        if not ok_line.startswith(b'OK '):
+            raise OSError('Guest not ready')
+        return guest
+    except Exception:
+        guest.close()
+        raise
+
+
 def active_units():
-    result = command('systemctl', 'list-units', '--type=service', '--state=active',
-                     '--plain', '--no-legend', 'agora-runtime@*.service')
-    return [line.split()[0] for line in result.stdout.decode().splitlines() if line.split()]
+    units = []
+    for pattern in ('agora-runtime@*.service', 'agora-qemu-runtime@*.service'):
+        result = command('systemctl', 'list-units', '--type=service', '--state=active',
+                         '--plain', '--no-legend', pattern)
+        units.extend(line.split()[0] for line in result.stdout.decode().splitlines() if line.split())
+    return units
 
 
 def running(unit):
@@ -75,21 +158,31 @@ def resource_capacity(canvas_id, template):
         raise Unavailable('Insufficient available host memory')
 
 
-def configure_launch(canvas_id, key):
+def configure_launch(canvas_id, key, backend='cloud-hypervisor'):
     template=options.resource_template(key)
     directory=STATE/'launch';directory.mkdir(mode=0o700,exist_ok=True)
     path=directory/f'{canvas_id}.env'
     temporary=directory/f'{canvas_id}.next'
-    temporary.write_text(f"AGORA_VM_CPUS=boot={template['vcpus']}\nAGORA_VM_MEMORY=size={template['memoryMiB']}M\nAGORA_VM_TEMPLATE={key}\n")
+    cid = allocate_qemu_cid(canvas_id) if backend == 'qemu' else 3
+    temporary.write_text(
+        f"AGORA_VM_CPUS=boot={template['vcpus']}\n"
+        f"AGORA_VM_MEMORY=size={template['memoryMiB']}M\n"
+        f"AGORA_VM_TEMPLATE={key}\n"
+        f"AGORA_QEMU_CPUS={template['vcpus']}\n"
+        f"AGORA_QEMU_MEMORY={template['memoryMiB']}\n"
+        f"AGORA_QEMU_CID={cid}\n"
+    )
     temporary.chmod(0o600);temporary.replace(path)
-    command('systemctl','set-property','--runtime',f'agora-runtime@{canvas_id}.service',
-            f"MemoryMax={template['memoryMiB']+512}M",f"CPUQuota={template['vcpus']*100}%")
+    unit = vm_unit(canvas_id, backend)
+    extra_mem = 1024 if backend == 'qemu' else 512
+    command('systemctl','set-property','--runtime',unit,
+            f"MemoryMax={template['memoryMiB']+extra_mem}M",f"CPUQuota={template['vcpus']*100}%")
 
 
 def save_settings(canvas_id,current):
     directory=STATE/'settings';directory.mkdir(mode=0o700,exist_ok=True)
     temporary=directory/f'{canvas_id}.next'
-    temporary.write_text(json.dumps({key:current[key] for key in ('revision','languages','resourceTemplate','diskGiB','lifetime')}))
+    temporary.write_text(json.dumps({key:current[key] for key in ('revision','languages','resourceTemplate','diskGiB','lifetime','vmBackend')}))
     temporary.chmod(0o600)
     with temporary.open('r+b') as stream: os.fsync(stream.fileno())
     temporary.replace(directory/f'{canvas_id}.json')
@@ -130,7 +223,7 @@ AGENT_SOURCE = Path('/usr/local/lib/agora-hypervisor/guest')
 
 def agent_version():
     import hashlib
-    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','paas.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','python_worker.py','javascript_worker.cjs','program_worker.py','runtime_options.py')]
+    files=[AGENT_SOURCE/name for name in ('runner.py','terminal.py','desktop.py','accounts.py','notebook.py','notebook_worker.py','proof_notebook.py','package_manager.py','workspace.py','workspace-crdt.cjs','containers.py','paas.py','fabric.py','metrics.py','artifact_worker.py','lean_worker.py','python_worker.py','javascript_worker.cjs','program_worker.py','runtime_options.py')]
     if not all(path.is_file() for path in files):return None
     return hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
 
@@ -142,13 +235,17 @@ def refresh_agent(directory):
 
 def prepare(canvas_id):
     directory = CANVASES / str(canvas_id)
-    unit = f'agora-runtime@{canvas_id}.service'
+    current = settings(canvas_id)
+    backend = current['vmBackend']
+    if backend == 'qemu' and not qemu_installed():
+        raise Unavailable('호스트에 qemu-system-x86_64가 설치되어 있지 않습니다.')
+    unit = vm_unit(canvas_id, backend)
     with guard:
         if not (directory/'guest.raw').exists():
             if not directory.exists() and len(list(CANVASES.iterdir())) >= MAX_DISKS:
                 raise Unavailable('Runtime storage limit reached')
             (directory/'guest.growing').unlink(missing_ok=True)
-            size=settings(canvas_id)['diskGiB']*1024**3
+            size=current['diskGiB']*1024**3
             disk_capacity(size)
             directory.mkdir(mode=0o700,exist_ok=True)
             try:
@@ -160,35 +257,33 @@ def prepare(canvas_id):
                 try:directory.rmdir()
                 except OSError:pass
                 raise
+        other_unit = any_running_unit(canvas_id)
+        if other_unit and other_unit != unit:
+            command('systemctl', 'stop', other_unit)
         if not running(unit):
             refresh_agent(directory)
             (directory/'guest.growing').unlink(missing_ok=True)
             if len(active_units()) >= MAX_ACTIVE:
                 raise Unavailable('Runtime capacity reached')
-            key=settings(canvas_id)['resourceTemplate']
+            key=current['resourceTemplate']
             resource_capacity(canvas_id,options.resource_template(key))
-            configure_launch(canvas_id,key)
+            configure_launch(canvas_id,key,backend)
             for name in ('vsock', 'api.sock', 'api.sock.lock'):
                 (directory / name).unlink(missing_ok=True)
             command('systemctl', 'start', unit)
         last_used[canvas_id] = time.monotonic()
-    return directory / 'vsock'
+    return guest_target(canvas_id)
 
 
 def exchange(path, request, response_timeout=23, on_output=None, port=5000, ready_timeout=25):
     deadline = time.monotonic() + ready_timeout
     while True:
         sent = False
+        conn = None
         try:
-            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            conn.settimeout(response_timeout)
-            conn.connect(str(path))
-            conn.sendall(f'CONNECT {port}\n'.encode())
+            conn = open_guest_stream(path, port, timeout=response_timeout)
+            sent = True
             with conn.makefile('rb') as reader:
-                reply = reader.readline(1024)
-                if not reply.startswith(b'OK '):
-                    raise OSError('Guest not ready')
-                sent = True
                 conn.sendall(json.dumps(request, ensure_ascii=True).encode() + b'\n')
                 output_bytes = 0
                 while True:
@@ -211,7 +306,40 @@ def exchange(path, request, response_timeout=23, on_output=None, port=5000, read
                 raise Unavailable('Guest did not become ready') from error
             time.sleep(.2)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
+
+
+def gpu_request(canvas_id, payload):
+    if not isinstance(payload, dict) or payload.get('operation', 'status') not in ('status', 'cuda_check', 'python_cuda', 'jobs'):
+        raise ValueError('Invalid GPU request')
+    if not GPU_WORKER_SOCKET.exists():
+        return {
+            'ok': False,
+            'workerOnline': False,
+            'error': 'GPU_WORKER_OFFLINE',
+            'message': '호스트 GPU 워커(agora-gpu-worker.service)가 실행 중이지 않습니다.',
+        }
+    req = {**payload, 'canvasId': canvas_id}
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(70)
+    try:
+        sock.connect(str(GPU_WORKER_SOCKET))
+        sock.sendall((json.dumps(req, ensure_ascii=True) + '\n').encode())
+        with sock.makefile('rb') as reader:
+            raw = reader.readline(MAX_RESPONSE + 1)
+        if not raw.endswith(b'\n') or len(raw) > MAX_RESPONSE:
+            return {'ok': False, 'error': 'GPU_WORKER_ERROR', 'message': 'Invalid GPU worker response'}
+        return json.loads(raw)
+    except OSError:
+        return {
+            'ok': False,
+            'workerOnline': False,
+            'error': 'GPU_WORKER_OFFLINE',
+            'message': '호스트 GPU 워커에 연결할 수 없습니다.',
+        }
+    finally:
+        sock.close()
 
 
 def settings(canvas_id):
@@ -220,10 +348,14 @@ def settings(canvas_id):
     languages={language:options.normalize(language,stored['languages'].get(language)) for language in options.CATALOG}
     key=stored.get('resourceTemplate',options.DEFAULT_RESOURCE_TEMPLATE)
     options.resource_template(key)
+    backend=options.vm_backend(stored.get('vmBackend',options.DEFAULT_VM_BACKEND))
     base=STATE/'base.raw'
     minimum=base.stat().st_size//1024**3 if base.is_file() else options.DEFAULT_DISK_GIB
     return {'revision':stored['revision'],'languages':languages,'catalog':options.catalogue(),
             'resourceTemplate':key,'resourceTemplates':options.RESOURCE_TEMPLATES,
+            'vmBackend':backend,'vmBackends':options.VM_BACKENDS,
+            'qemuInstalled':qemu_installed(),'gpuRenderDevice':gpu_render_device(),
+            'gpuWorkerOnline':GPU_WORKER_SOCKET.exists(),
             'diskGiB':max(minimum,options.disk_size(stored.get('diskGiB',options.DEFAULT_DISK_GIB)),
                           ((CANVASES/str(canvas_id)/'guest.raw').stat().st_size//1024**3 if (CANVASES/str(canvas_id)/'guest.raw').exists() else 0)),
             'diskSizesGiB':[size for size in options.DISK_SIZES_GIB if size>=minimum],
@@ -251,16 +383,24 @@ def stops_at(canvas_id, policy, now):
 
 
 def container_activity(canvas_id):
-    """Containers running or starting in a VM, or None when it does not answer."""
+    """Containers or desktop sessions running in a VM, or None when it does not answer."""
     directory=CANVASES/str(canvas_id)
     try:
         version=agent_version();marker=directory/'agent-version'
         # An agent from before this question existed cannot answer it until its VM restarts.
         if not version or not marker.exists() or marker.read_text()!=version:return 0
-        found=exchange(directory/'vsock',{'operation':'activity'},response_timeout=10,port=5004,ready_timeout=3)
+        found=exchange(guest_target(canvas_id),{'operation':'activity'},response_timeout=10,port=5004,ready_timeout=3)
     except (OSError,ValueError,Unavailable):return None
     if not isinstance(found,dict) or any(type(found.get(key)) is not int for key in ('running','jobs')):return None
-    return found['running']+found['jobs']
+    total = found['running'] + found['jobs']
+    if settings(canvas_id)['vmBackend']=='qemu':
+        try:
+            desk=exchange(guest_target(canvas_id),{'operation':'activity'},response_timeout=5,port=5006,ready_timeout=2)
+            if isinstance(desk,dict) and type(desk.get('clients')) is int:
+                total += desk['clients']
+        except (OSError,ValueError,Unavailable):
+            pass
+    return total
 
 
 def count_containers(now):
@@ -296,10 +436,10 @@ def delete_runtime(canvas_id):
     marker=deleted/str(canvas_id)
     with marker.open('a') as stream:os.fsync(stream.fileno())
     fsync_directory(deleted)
-    unit=f'agora-runtime@{canvas_id}.service'
-    command('systemctl','stop',unit)
+    for unit in (f'agora-runtime@{canvas_id}.service', f'agora-qemu-runtime@{canvas_id}.service'):
+        command('systemctl','stop',unit)
     command('systemctl','stop',f'agora-runtime-network@{canvas_id}.service')
-    if running(unit): raise Unavailable('Runtime did not stop')
+    if any_running_unit(canvas_id): raise Unavailable('Runtime did not stop')
     directory=CANVASES/str(canvas_id)
     if directory.exists():shutil.rmtree(directory)
     for folder,suffixes in [('settings',['.json','.next']),('launch',['.env','.next'])]:
@@ -309,11 +449,13 @@ def delete_runtime(canvas_id):
         if backup.is_dir() and not backup.is_symlink():
             (backup/f'{canvas_id}.raw').unlink(missing_ok=True)
             fsync_directory(backup)
-    command('systemctl','revert',unit)
+    command('systemctl','revert',f'agora-runtime@{canvas_id}.service')
+    command('systemctl','revert',f'agora-qemu-runtime@{canvas_id}.service')
     fsync_directory(CANVASES)
     last_used.pop(canvas_id,None)
     ide_leases.pop(canvas_id,None)
     container_use.pop(canvas_id,None)
+    qemu_cids.pop(canvas_id,None)
     # Tombstone fences delayed holders of the old lock before it is reclaimed.
     locks.pop(canvas_id,None)
     return {'deleted':True}
@@ -377,13 +519,14 @@ def _terminal_guest_path(canvas_id, operation, lock, defer_upgrade=False):
         try:
             if (STATE / 'deleted' / str(canvas_id)).exists():
                 raise ValueError('Deleted canvas')
-            if running(f'agora-runtime@{canvas_id}.service'):
-                command('systemctl', 'stop', f'agora-runtime@{canvas_id}.service')
+            active = any_running_unit(canvas_id)
+            if active:
+                command('systemctl', 'stop', active)
             return prepare(canvas_id)
         finally:
             lock.release()
-    if running(f'agora-runtime@{canvas_id}.service'):
-        return directory / 'vsock'
+    if any_running_unit(canvas_id):
+        return guest_target(canvas_id)
     with lock:
         if (STATE / 'deleted' / str(canvas_id)).exists():
             raise ValueError('Deleted canvas')
@@ -461,7 +604,7 @@ def host_metrics(canvas_id, unit_running):
     if disk.exists():
         stat=disk.stat();result['image']={'size':stat.st_size,'allocated':stat.st_blocks*512}
     if not unit_running:return result
-    unit=f'agora-runtime@{canvas_id}.service'
+    unit=vm_unit(canvas_id)
     try:
         shown=subprocess.run(['systemctl','show','-p','ControlGroup','-p','ActiveEnterTimestampMonotonic','--value',unit],capture_output=True,text=True,timeout=5).stdout.split('\n')
         group=Path('/sys/fs/cgroup')/shown[0].strip().lstrip('/')
@@ -469,8 +612,11 @@ def host_metrics(canvas_id, unit_running):
         if len(shown)>1 and shown[1].strip().isdigit() and int(shown[1]):
             result['runningSeconds']=round(time.monotonic()-int(shown[1])/1e6)
     except (OSError,subprocess.SubprocessError,ValueError):pass
-    try:result['devices']=_vmm_counters(directory/'api.sock')
-    except (OSError,ValueError):result['devices']={}
+    if current['vmBackend']=='cloud-hypervisor':
+        try:result['devices']=_vmm_counters(directory/'api.sock')
+        except (OSError,ValueError):result['devices']={}
+    else:
+        result['devices']={}
     return result
 
 
@@ -480,7 +626,7 @@ def metrics_request(canvas_id, payload):
     since,detail=payload.get('since'),payload.get('detail',True)
     if since is not None and (type(since) is not int or since<0):raise ValueError('Invalid metrics request')
     if type(detail) is not bool:raise ValueError('Invalid metrics request')
-    unit_running=running(f'agora-runtime@{canvas_id}.service')
+    unit_running=bool(any_running_unit(canvas_id))
     result={'vm':'running' if unit_running else 'stopped','host':host_metrics(canvas_id,unit_running)}
     with guard:
         deadline, opened, staged = ide_leases.get(canvas_id, (0, False, False))
@@ -498,7 +644,7 @@ def metrics_request(canvas_id, payload):
         result['guestError']='METRICS_AGENT_UPGRADE_REQUIRED';return result
     request={'operation':'metrics','detail':detail,**({'since':since} if since is not None else {})}
     try:
-        guest=exchange(directory/'vsock',request,response_timeout=10,port=5005,ready_timeout=3)
+        guest=exchange(guest_target(canvas_id),request,response_timeout=10,port=5005,ready_timeout=3)
     except Unavailable:
         result['guestError']='METRICS_GUEST_UNAVAILABLE';return result
     if not isinstance(guest,dict) or 'error' in guest:
@@ -512,11 +658,11 @@ def container_request(canvas_id, payload):
         raise ValueError('Invalid container request')
     with guard:container_lock=locks.setdefault(canvas_id,threading.Lock())
     directory=CANVASES/str(canvas_id)
-    if running(f'agora-runtime@{canvas_id}.service'):
+    if any_running_unit(canvas_id):
         version=agent_version();marker=directory/'agent-version'
         if not version or not marker.exists() or marker.read_text()!=version:
             return {'error':'CONTAINER_AGENT_UPGRADE_REQUIRED'}
-        path=directory/'vsock'
+        path=guest_target(canvas_id)
     elif payload['operation'] in CONTAINER_PASSIVE:
         operation=payload['operation']
         if operation=='status':return {'vm':'stopped','containers':{},'images':{},'languages':settings(canvas_id)['languages'],**({'network':{}} if payload.get('network') else {})}
@@ -547,8 +693,9 @@ def execute(request, on_output=None):
     stream=request.get('stream',False)
     if type(stream) is not bool: raise ValueError('Invalid stream flag')
     action=request.get('action','execute')
-    shapes={'ide_lease':{'canvasId','action','open','staged'},'workspace':{'canvasId','action','request'},'container':{'canvasId','action','request'},'metrics':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
+    shapes={'ide_lease':{'canvasId','action','open','staged'},'workspace':{'canvasId','action','request'},'container':{'canvasId','action','request'},'metrics':{'canvasId','action','request'},'desktop':{'canvasId','action','request'},'gpu':{'canvasId','action','request'},'notebook':{'canvasId','action','operation','notebook','code'},'terminal':{'canvasId','action','owner','terminal','operation','data','cols','rows','offset'},'terminal_account':{'canvasId','action','owner','operation'},'build':{'canvasId','action','language','code'},'execute':{'canvasId','language','code'},'reset':{'canvasId','action'},'delete':{'canvasId','action'},'java_dependencies':{'canvasId','action'},
             'resources_set':{'canvasId','action','template','revision'},
+            'backend_set':{'canvasId','action','backend','revision'},
             'disk_set':{'canvasId','action','sizeGiB','revision'},
             'lifetime_set':{'canvasId','action','lifetime','revision'},
             'settings_get':{'canvasId','action'},'settings_set':{'canvasId','action','language','config','revision'}}
@@ -565,6 +712,9 @@ def execute(request, on_output=None):
     elif action=='settings_set':
         language=request['language']
         config=options.normalize(language,request['config'])
+        if type(request['revision']) is not int or request['revision']<0: raise ValueError('Invalid revision')
+    if action=='backend_set':
+        options.vm_backend(request['backend'])
         if type(request['revision']) is not int or request['revision']<0: raise ValueError('Invalid revision')
     if action=='resources_set':
         options.resource_template(request['template'])
@@ -585,7 +735,7 @@ def execute(request, on_output=None):
         with lease_lock:
             if (STATE/'deleted'/str(canvas_id)).exists():
                 raise Unavailable('Deleted runtime')
-            if not running(f'agora-runtime@{canvas_id}.service'):
+            if not any_running_unit(canvas_id):
                 prepare(canvas_id)
             with guard:
                 # Cover the broker's 30-second renewal interval, even if the browser is suspended.
@@ -598,17 +748,33 @@ def execute(request, on_output=None):
             raise ValueError('Invalid workspace request')
         with guard:workspace_lock=locks.setdefault(canvas_id,threading.Lock())
         directory=CANVASES/str(canvas_id)
-        if running(f'agora-runtime@{canvas_id}.service'):
+        if any_running_unit(canvas_id):
             version=agent_version();marker=directory/'agent-version'
             if not version or not marker.exists() or marker.read_text()!=version:
                 return {'error':'WORKSPACE_AGENT_UPGRADE_REQUIRED'}
-            path=directory/'vsock'
+            path=guest_target(canvas_id)
         else:
             with workspace_lock:
                 if (STATE/'deleted'/str(canvas_id)).exists():raise ValueError('Deleted canvas')
                 path=prepare(canvas_id)
         with guard:last_used[canvas_id]=time.monotonic()
         return exchange(path,request['request'],response_timeout=15,port=5003)
+    if action=='gpu':
+        return gpu_request(canvas_id, request['request'])
+    if action=='desktop':
+        payload=request['request']
+        if not isinstance(payload,dict) or payload.get('operation') not in ('status','start','stop','launch_app','install_browser','activity'):
+            raise ValueError('Invalid desktop request')
+        if settings(canvas_id)['vmBackend']!='qemu':
+            return {
+                'ok': False,
+                'error': 'DESKTOP_REQUIRES_QEMU',
+                'message': '원격 데스크톱은 QEMU + virgl 프로파일 VM에서만 사용할 수 있습니다. 실행 환경에서 VM 백엔드를 QEMU로 전환하세요.',
+            }
+        with guard:desktop_lock=locks.setdefault(canvas_id,threading.Lock())
+        path=_terminal_guest_path(canvas_id,payload['operation'],desktop_lock)
+        with guard:last_used[canvas_id]=time.monotonic()
+        return exchange(path,payload,response_timeout=20,port=5006)
     if action=='metrics':return metrics_request(canvas_id,request['request'])
     if action=='container':
         return container_request(canvas_id,request['request'])
@@ -621,7 +787,7 @@ def execute(request, on_output=None):
         cleaned_account = validate_terminal_account(request.get('account'))
         if request['operation']=='upsert' and cleaned_account is None:
             raise ValueError('Account configuration required')
-        if request['operation']=='get' and not running(f'agora-runtime@{canvas_id}.service') and not (CANVASES/str(canvas_id)/'guest.raw').exists():
+        if request['operation']=='get' and not any_running_unit(canvas_id) and not (CANVASES/str(canvas_id)/'guest.raw').exists():
             return {'exists':False,'owner':request['owner'],'isAdmin':is_admin,'displayName':nickname[:64],'shell':'/bin/bash','startDir':'workspace','promptMode':'username','passwordSet':False}
         with guard:terminal_lock=locks.setdefault(canvas_id,threading.Lock())
         payload={'operation':'account_'+request['operation'],'owner':request['owner'],'isAdmin':is_admin,'nickname':nickname}
@@ -644,7 +810,7 @@ def execute(request, on_output=None):
         is_admin, nickname = _validate_terminal_identity(request)
         cleaned_account = validate_terminal_account(request.get('account'))
         with guard:terminal_lock=locks.setdefault(canvas_id,threading.Lock())
-        if request['operation']!='open' and not running(f'agora-runtime@{canvas_id}.service'):return {'expired':True}
+        if request['operation']!='open' and not any_running_unit(canvas_id):return {'expired':True}
         payload={key:request[key] for key in ('operation','data','cols','rows','offset')};payload['session']=str(request['owner'])+':'+request['terminal'];payload['pythonEngine']=settings(canvas_id)['languages']['python']['engine']
         if request['operation']=='open':
             payload['isAdmin']=is_admin
@@ -676,7 +842,8 @@ def execute(request, on_output=None):
                 if disk.exists():
                     disk.with_name('guest.growing').unlink(missing_ok=True)
                     disk_capacity(request['sizeGiB']*1024**3)
-                    command('systemctl','stop',f'agora-runtime@{canvas_id}.service')
+                    active = any_running_unit(canvas_id)
+                    if active: command('systemctl','stop',active)
                     # Resize a private copy and atomically swap only after a successful fs check.
                     replace_disk(disk,disk,request['sizeGiB']*1024**3)
                 current['diskGiB']=request['sizeGiB'];current['revision']+=1
@@ -693,15 +860,33 @@ def execute(request, on_output=None):
                 # Look at its containers again soon under the new rule.
                 container_use.pop(canvas_id,None)
                 return current
+        if action=='backend_set':
+            with guard:
+                current=settings(canvas_id)
+                if current['revision']!=request['revision']: raise ValueError('다른 사용자가 실행 환경을 변경했습니다. 다시 불러온 뒤 적용하세요.')
+                if request['backend']=='qemu' and not qemu_installed():
+                    return {
+                        'error': 'QEMU_NOT_INSTALLED',
+                        'message': '호스트에 qemu-system-x86_64가 설치되어 있지 않습니다. sudo apt install -y qemu-system-x86 후 다시 시도하세요.',
+                    }
+                if current['vmBackend']==request['backend']: return current
+                active=any_running_unit(canvas_id)
+                if active:
+                    command('systemctl','stop',active)
+                current['vmBackend']=request['backend'];current['revision']+=1
+                save_settings(canvas_id,current)
+                last_used.pop(canvas_id,None)
+                return current
         if action=='resources_set':
             with guard:
                 current=settings(canvas_id)
                 if current['revision']!=request['revision']: raise ValueError('다른 사용자가 실행 환경을 변경했습니다. 다시 불러온 뒤 적용하세요.')
                 if current['resourceTemplate']==request['template']: return current
                 # Stop before changing the durable boot template. Files have been synced by the guest.
-                if running(f'agora-runtime@{canvas_id}.service'):
+                active=any_running_unit(canvas_id)
+                if active:
                     resource_capacity(canvas_id,options.resource_template(request['template']))
-                    command('systemctl','stop',f'agora-runtime@{canvas_id}.service')
+                    command('systemctl','stop',active)
                 current['resourceTemplate']=request['template'];current['revision']+=1
                 save_settings(canvas_id,current)
                 last_used.pop(canvas_id,None)
@@ -710,8 +895,8 @@ def execute(request, on_output=None):
             current=settings(canvas_id)
             if current['revision']!=request['revision']: raise ValueError('다른 사용자가 실행 환경을 변경했습니다. 다시 불러온 뒤 적용하세요.')
             if current['languages'][language]==config: return current
-            if running(f'agora-runtime@{canvas_id}.service'):
-                result=exchange(CANVASES/str(canvas_id)/'vsock',{'action':'configure','language':language,'runtime':config})
+            if any_running_unit(canvas_id):
+                result=exchange(guest_target(canvas_id),{'action':'configure','language':language,'runtime':config})
                 if not result.get('configured'): raise Unavailable('Guest configuration failed')
             current['languages'][language]=config
             current['revision']+=1
@@ -719,9 +904,10 @@ def execute(request, on_output=None):
             return current
         if action=='notebook':
             directory=CANVASES/str(canvas_id);version=agent_version();marker=directory/'agent-version'
-            if running(f'agora-runtime@{canvas_id}.service') and version and (not marker.exists() or marker.read_text()!=version):
+            active=any_running_unit(canvas_id)
+            if active and version and (not marker.exists() or marker.read_text()!=version):
                 if request['operation']!='prepare':return {'exitCode':1,'outputs':[],'error':'환경 준비를 눌러 새 주피터 기능을 적용하세요. VM이 한 번 재시작되며 파일은 유지됩니다.'}
-                command('systemctl','stop',f'agora-runtime@{canvas_id}.service')
+                command('systemctl','stop',active)
             payload={key:request[key] for key in ('action','operation','notebook','code')};payload['runtime']=settings(canvas_id)['languages']['python']
             result=exchange(prepare(canvas_id),payload,response_timeout=210 if request['operation']=='prepare' else 50)
             with guard:last_used[canvas_id]=time.monotonic()
@@ -730,13 +916,13 @@ def execute(request, on_output=None):
             result=exchange(prepare(canvas_id),{'action':'java_dependencies','runtime':settings(canvas_id)['languages']['java']},response_timeout=185)
             with guard:last_used[canvas_id]=time.monotonic()
             return result
-        if action=='reset' and not running(f'agora-runtime@{canvas_id}.service'): return {'reset':True}
+        if action=='reset' and not any_running_unit(canvas_id): return {'reset':True}
         payload={'action':'reset'} if action=='reset' else {'language':language,'code':code,'runtime':settings(canvas_id)['languages'][language]}
         if action=='execute' and 'stdin' in request:payload['stdin']=request['stdin']
         if action=='execute' and variables:
             directory=CANVASES/str(canvas_id);version=agent_version();marker=directory/'agent-version'
             # An older guest agent refuses the variables. Restarting it here would end running containers and terminals.
-            if running(f'agora-runtime@{canvas_id}.service') and version and (not marker.exists() or marker.read_text()!=version):
+            if any_running_unit(canvas_id) and version and (not marker.exists() or marker.read_text()!=version):
                 return {'exitCode':1,'output':'환경 변수를 쓰려면 실행 VM을 한 번 다시 시작해야 합니다. 터미널 객체를 열면 새 버전으로 다시 시작되며 파일은 유지됩니다.','timedOut':False,'truncated':False,'environmentReset':False}
             payload['env']=variables
         if action=='execute' and language=='bash':payload['pythonRuntime']=settings(canvas_id)['languages']['python']
@@ -764,7 +950,8 @@ def reap():
                 if not lock.acquire(blocking=False):
                     continue
                 try:
-                    command('systemctl', 'stop', f'agora-runtime@{canvas}.service')
+                    active = any_running_unit(canvas)
+                    if active: command('systemctl', 'stop', active)
                     del last_used[canvas]
                     ide_leases.pop(canvas, None)
                     container_use.pop(canvas, None)
@@ -795,7 +982,7 @@ def terminal_legacy_attach(request,handler,result):
             commands.append(command)
         if not commands:commands=[{'operation':'poll','data':'',**{key:base[key] for key in ('cols','rows')}}]
         for command in commands:
-            result=exchange(CANVASES/str(canvas_id)/'vsock',{**base,**command,'offset':cursor},response_timeout=5,port=5001)
+            result=exchange(guest_target(canvas_id),{**base,**command,'offset':cursor},response_timeout=5,port=5001)
             if result.get('error') or result.get('expired'):raise Unavailable('Terminal session expired')
             cursor=result.get('offset',cursor)
             if result.get('closed'):
@@ -811,7 +998,7 @@ def terminal_legacy_attach(request,handler,result):
 
 def terminal_attach(request, handler):
     canvas_id=request.get('canvasId');directory=CANVASES/str(canvas_id);marker=directory/'agent-version';version=agent_version()
-    legacy=type(canvas_id)is int and running(f'agora-runtime@{canvas_id}.service') and version and (not marker.exists() or marker.read_text()!=version)
+    legacy=type(canvas_id)is int and bool(any_running_unit(canvas_id)) and version and (not marker.exists() or marker.read_text()!=version)
     initial={**request,'action':'terminal','operation':'open'}
     request_slot.defer_upgrade=True
     try:result=execute(initial)
@@ -821,11 +1008,8 @@ def terminal_attach(request, handler):
             initial['account'].pop('password', None)
     if 'error' in result:raise Unavailable('Terminal could not open')
     if legacy:return terminal_legacy_attach(request,handler,result)
-    guest=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);guest.settimeout(5)
+    guest=open_guest_stream(guest_target(canvas_id),5001,timeout=5)
     try:
-        guest.connect(str(CANVASES/str(canvas_id)/'vsock'));guest.sendall(b'CONNECT 5001\n')
-        with guest.makefile('rb') as reader:
-            if not reader.readline(1024).startswith(b'OK '):raise Unavailable('Terminal guest unavailable')
         payload={key:initial[key] for key in ('data','cols','rows','offset')}
         payload.update(operation='attach',session=str(request['owner'])+':'+request['terminal'],pythonEngine=settings(canvas_id)['languages']['python']['engine'],isAdmin=bool(request.get('isAdmin',False)),nickname=str(request.get('nickname','')))
         guest.sendall(json.dumps(payload).encode()+b'\n')
@@ -847,6 +1031,77 @@ def terminal_attach(request, handler):
                 refreshed=time.monotonic()
     finally:guest.close()
 
+def desktop_attach(request, handler):
+    canvas_id = request.get('canvasId')
+    owner = request.get('owner')
+    mode = request.get('mode', 'private')
+    session_id = str(request.get('sessionId') or 'main')
+    width = request.get('width', 1280)
+    height = request.get('height', 720)
+    is_admin = bool(request.get('isAdmin', False))
+    nickname = str(request.get('nickname', ''))[:128]
+    if type(canvas_id) is not int or not 0 < canvas_id <= 2147483647:
+        raise ValueError('Invalid canvas')
+    if type(owner) is not int or owner <= 0 or mode not in ('private', 'shared') or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', session_id):
+        raise ValueError('Invalid desktop attach request')
+    if settings(canvas_id)['vmBackend'] != 'qemu':
+        handler.connection.sendall((json.dumps({
+            'ok': False,
+            'error': 'DESKTOP_REQUIRES_QEMU',
+            'message': '원격 데스크톱은 QEMU + virgl 프로파일 VM에서만 사용할 수 있습니다. 실행 환경에서 VM 백엔드를 QEMU로 전환하세요.',
+        }) + '\n').encode())
+        return
+    with guard:
+        desktop_lock = locks.setdefault(canvas_id, threading.Lock())
+    path = _terminal_guest_path(canvas_id, 'open', desktop_lock)
+    guest = open_guest_stream(path, 5006, timeout=12)
+    try:
+        payload = {
+            'operation': 'connect',
+            'mode': mode,
+            'owner': owner,
+            'sessionId': session_id,
+            'width': int(width) if isinstance(width, (int, float)) else 1280,
+            'height': int(height) if isinstance(height, (int, float)) else 720,
+            'isAdmin': is_admin,
+            'nickname': nickname,
+        }
+        guest.sendall((json.dumps(payload) + '\n').encode())
+        ack_buf = bytearray()
+        while b'\n' not in ack_buf:
+            if len(ack_buf) > 65536:
+                raise Unavailable('Invalid desktop ack')
+            chunk = guest.recv(4096)
+            if not chunk:
+                raise Unavailable('Desktop guest closed')
+            ack_buf.extend(chunk)
+        ack_line, _, extra = bytes(ack_buf).partition(b'\n')
+        ack = json.loads(ack_line)
+        handler.connection.sendall(ack_line + b'\n')
+        if not ack.get('ok'):
+            return
+        if extra:
+            handler.connection.sendall(extra)
+        handler.connection.settimeout(30)
+        guest.settimeout(30)
+        refreshed = time.monotonic()
+        while True:
+            readable, _, _ = select.select([handler.connection, guest], [], [], 5)
+            for source in readable:
+                data = handler.connection.recv(32768) if source is handler.connection else guest.recv(32768)
+                if not data:
+                    return
+                (guest if source is handler.connection else handler.connection).sendall(data)
+            if time.monotonic() - refreshed >= 5:
+                with guard:
+                    if canvas_id not in locks or (STATE / 'deleted' / str(canvas_id)).exists():
+                        raise Unavailable('Deleted runtime')
+                    last_used[canvas_id] = time.monotonic()
+                refreshed = time.monotonic()
+    finally:
+        guest.close()
+
+
 def _describe(request):
     if not isinstance(request, dict): return 'request'
     return ' '.join(f'{key}={request[key]}' for key in ('canvasId', 'action', 'operation') if isinstance(request.get(key), (int, str)))
@@ -860,6 +1115,15 @@ class Handler(socketserver.StreamRequestHandler):
             if len(data) > MAX_REQUEST or not data.endswith(b'\n'):
                 raise ValueError('Invalid request')
             request = json.loads(data)
+            if isinstance(request,dict) and request.get('action')=='desktop_attach':
+                slots.release();request_slot.released=True
+                if not desktop_slots.acquire(blocking=False):raise Unavailable('Desktop stream capacity reached')
+                try:desktop_attach(request,self)
+                except (OSError,ValueError,Unavailable) as error:
+                    try:self.wfile.write((json.dumps({'ok':False,'error':'DESKTOP_UNAVAILABLE','message':str(error)[:240]})+'\n').encode());self.wfile.flush()
+                    except OSError:pass
+                finally:desktop_slots.release()
+                return
             if isinstance(request,dict) and request.get('action')=='terminal_attach':
                 slots.release();request_slot.released=True
                 if not terminal_slots.acquire(blocking=False):raise Unavailable('Terminal stream capacity reached')
@@ -916,7 +1180,7 @@ def main():
     os.chmod(SOCKET.parent, 0o710)
     SOCKET.unlink(missing_ok=True)
     for unit in active_units():
-        instance = unit.removeprefix('agora-runtime@').removesuffix('.service')
+        instance = unit.split('@', 1)[1].removesuffix('.service') if '@' in unit else ''
         if instance.isdecimal():
             canvas_id = int(instance)
             locks[canvas_id] = threading.Lock()
