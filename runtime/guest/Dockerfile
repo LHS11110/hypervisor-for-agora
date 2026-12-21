@@ -57,8 +57,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends docker.io docke
     && printf '[containers]\nnetns = "host"\ndefault_sysctls = []\nlog_driver = "k8s-file"\nlog_size_max = 1048576\npids_limit = 256\n\n[engine]\ncgroup_manager = "cgroupfs"\nevents_logger = "file"\nruntime = "crun"\n' > /etc/containers/containers.conf \
     && printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/50-agora.conf \
     && mkdir -p /var/lib/containers /var/lib/agora-containers /var/lib/agora-desktop && chmod 700 /var/lib/containers /var/lib/agora-containers /var/lib/agora-desktop
-# Lightweight remote desktop (Openbox + xterm via Xtigervnc). Chromium stays optional on demand.
-RUN apt-get update && apt-get install -y --no-install-recommends tigervnc-standalone-server openbox xterm dbus-x11 x11-xserver-utils \
+# Lightweight real OS desktop (XFCE4 + Thunar + Mousepad + Task Manager + system monitor panel plugins + wmctrl + Noto CJK + Xorg/Mesa virgl for hardware GPU rendering, with Openbox/Xtigervnc fallback). Chromium stays optional on demand.
+RUN apt-get update && apt-get install -y --no-install-recommends tigervnc-standalone-server xserver-xorg-core xserver-xorg-input-evdev libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgbm1 mesa-utils xfce4 xfce4-terminal thunar mousepad xfce4-taskmanager xfce4-systemload-plugin xfce4-netload-plugin xfce4-fsguard-plugin wmctrl adwaita-icon-theme fonts-noto-cjk openbox xterm dbus-x11 x11-xserver-utils \
     && rm -rf /var/lib/apt/lists/*
 COPY init /usr/local/sbin/agora-init
 RUN chmod 0755 /usr/local/sbin/agora-init && chmod 0644 /usr/local/lib/*worker* /usr/local/lib/agora-runner.py

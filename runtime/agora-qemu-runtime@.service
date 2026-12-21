@@ -14,6 +14,9 @@ BindPaths=/dev/kvm
 BindPaths=/dev/net/tun
 BindPaths=/dev/vhost-vsock
 BindPaths=/dev/dri/renderD128
+BindPaths=-/dev/nvidiactl
+BindPaths=-/dev/nvidia0
+BindPaths=-/dev/nvidia-modeset
 BindReadOnlyPaths=/var/lib/agora-runtime/vmlinuz:/firmware/vmlinuz
 PrivateDevices=yes
 DevicePolicy=closed
@@ -64,4 +67,4 @@ StandardOutput=journal
 StandardError=journal
 Environment=AGORA_QEMU_CPUS=1 AGORA_QEMU_MEMORY=1024 AGORA_VM_TEMPLATE=small AGORA_QEMU_CID=100
 EnvironmentFile=-/var/lib/agora-runtime/launch/%i.env
-ExecStart=/usr/bin/qemu-system-x86_64 -name agora-vm-%i -machine q35,accel=kvm -cpu host -smp ${AGORA_QEMU_CPUS} -m ${AGORA_QEMU_MEMORY}M -kernel /firmware/vmlinuz -append "root=/dev/vda rw init=/usr/local/sbin/agora-init agora.resources=${AGORA_VM_TEMPLATE} console=null" -drive file=/data/guest.raw,format=raw,if=virtio,cache=none -netdev tap,id=net0,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=net0,mac=02:00:00:00:00:02 -device vhost-vsock-pci,guest-cid=${AGORA_QEMU_CID} -device virtio-gpu-gl-pci -display egl-headless,rendernode=/dev/dri/renderD128 -nographic -serial none -monitor none
+ExecStart=/usr/bin/qemu-system-x86_64 -name agora-vm-%i -machine q35,accel=kvm -cpu host -smp ${AGORA_QEMU_CPUS} -m ${AGORA_QEMU_MEMORY}M -kernel /firmware/vmlinuz -append "root=/dev/vda rw init=/usr/local/sbin/agora-init agora.resources=${AGORA_VM_TEMPLATE} console=null" -drive file=/data/guest.raw,format=raw,if=virtio,cache=none -netdev tap,id=net0,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=net0,mac=02:00:00:00:00:02 -device vhost-vsock-pci,guest-cid=${AGORA_QEMU_CID} -device qemu-xhci -device usb-tablet -device usb-kbd -vga none -device virtio-gpu-gl-pci -display egl-headless,rendernode=/dev/dri/renderD128,gl=on -vnc unix:/data/qemu-vnc.sock -serial none -monitor none

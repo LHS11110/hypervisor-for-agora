@@ -12,6 +12,9 @@ echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 insmod /runtime-modules/vsock.ko
 insmod /runtime-modules/vmw_vsock_virtio_transport_common.ko
 insmod /runtime-modules/vmw_vsock_virtio_transport.ko
+# Optional virtio-gpu DRM modules for QEMU+virgl hardware desktop rendering (ignored on Cloud Hypervisor).
+if [ -f /runtime-modules/virtio_dma_buf.ko ]; then insmod /runtime-modules/virtio_dma_buf.ko || true; fi
+if [ -f /runtime-modules/virtio_gpu.ko ]; then insmod /runtime-modules/virtio_gpu.ko || true; fi
 # Each VM has the same private guest subnet inside its own host namespace.
 printf '1\n' > /proc/sys/net/ipv6/conf/all/disable_ipv6
 printf '1\n' > /proc/sys/net/ipv6/conf/default/disable_ipv6

@@ -22,7 +22,7 @@ docker build -t agora-runtime-guest:local "$ROOT/runtime/guest"
 container=$(docker create agora-runtime-guest:local)
 mkdir "$TEMP/root"
 docker export "$container" | tar -xf - -C "$TEMP/root"
-for name in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport overlay; do
+for name in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport overlay virtio_dma_buf virtio_gpu; do
   module=$(modinfo -n "$name")
   case "$module" in
     *.zst) zstd -dq "$module" -o "$TEMP/root/runtime-modules/$name.ko" ;;

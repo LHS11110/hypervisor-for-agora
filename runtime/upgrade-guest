@@ -5,7 +5,19 @@ set -euo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 STATE=/var/lib/agora-runtime
-NEW=${1:?Pass the directory produced by prepare-guest}
+NO_BACKUP=${NO_BACKUP:-0}
+NEW=''
+for arg in "$@"; do
+  case "$arg" in
+    --no-backup) NO_BACKUP=1 ;;
+    -*) echo "Unknown option: $arg" >&2; exit 1 ;;
+    *)
+      [[ -z "$NEW" ]] || { echo "Unexpected argument: $arg" >&2; exit 1; }
+      NEW="$arg"
+      ;;
+  esac
+done
+: "${NEW:?Pass the directory produced by prepare-guest}"
 [[ -f "$NEW/base.raw" && -f "$NEW/vmlinuz" ]] || exit 1
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -13,59 +25,75 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 # onto the same large filesystem (scripts/relocate-runtime-storage.sh), so a full set of
 # rollback copies never lands on the root disk.
 BACKUP_ROOT="$STATE/backups"
-install -d -m 0700 "$BACKUP_ROOT"
 BACKUP="$BACKUP_ROOT/backup-$STAMP"
-# Refuse before touching any VM if the rollback copies cannot fit (sparse copies need
-# only the allocated blocks), keeping 4 GiB spare on that filesystem.
-NEEDED=$(( $(du -s --block-size=1 "$STATE/base.raw" | cut -f1) + 4 * 1024 * 1024 * 1024 ))
-for disk in "$STATE"/canvases/*/guest.raw; do
-  [[ -f "$disk" ]] && NEEDED=$(( NEEDED + $(du -s --block-size=1 "$disk" | cut -f1) ))
-done
-FREE=$(df --output=avail -B1 "$BACKUP_ROOT" | tail -1)
-(( FREE >= NEEDED )) || { printf 'Insufficient space for rollback disks in %s: need %s, free %s.\n' "$BACKUP_ROOT" "$(numfmt --to=iec "$NEEDED")" "$(numfmt --to=iec "$FREE")" >&2; exit 1; }
-mkdir -p "$BACKUP"
+if (( ! NO_BACKUP )); then
+  install -d -m 0700 "$BACKUP_ROOT"
+  # Refuse before touching any VM if the rollback copies cannot fit (sparse copies need
+  # only the allocated blocks), keeping 4 GiB spare on that filesystem.
+  NEEDED=$(( $(du -s --block-size=1 "$STATE/base.raw" | cut -f1) + 4 * 1024 * 1024 * 1024 ))
+  for disk in "$STATE"/canvases/*/guest.raw; do
+    [[ -f "$disk" ]] && NEEDED=$(( NEEDED + $(du -s --block-size=1 "$disk" | cut -f1) ))
+  done
+  FREE=$(df --output=avail -B1 "$BACKUP_ROOT" | tail -1)
+  (( FREE >= NEEDED )) || { printf 'Insufficient space for rollback disks in %s: need %s, free %s.\n' "$BACKUP_ROOT" "$(numfmt --to=iec "$NEEDED")" "$(numfmt --to=iec "$FREE")" >&2; exit 1; }
+  mkdir -p "$BACKUP"
+fi
 TEMP=$(mktemp -d "$STATE/.upgrade.XXXXXXXX")
 mkdir "$TEMP/old" "$TEMP/new"
-mapfile -t ACTIVE < <(systemctl list-units --type=service --state=active --plain --no-legend 'agora-runtime@*.service' | awk '{print $1}')
+if (( NO_BACKUP )); then
+  META_BACKUP="$TEMP/rollback"
+  mkdir "$META_BACKUP"
+else
+  META_BACKUP="$BACKUP"
+fi
+mapfile -t ACTIVE < <(systemctl list-units --type=service --state=active --plain --no-legend 'agora-runtime@*.service' 'agora-qemu-runtime@*.service' | awk '{print $1}')
 cleanup() {
   result=$?
   mountpoint -q "$TEMP/new" && umount "$TEMP/new" || true
   mountpoint -q "$TEMP/old" && umount "$TEMP/old" || true
-  rm -rf "$TEMP"
   if [[ $result != 0 ]]; then
-    echo 'Upgrade failed; restoring previous disks and manager.' >&2
-    for disk in "$BACKUP"/*.raw; do
-      [[ -f "$disk" ]] || continue
-      name=${disk##*/}
-      if [[ "$name" == base.raw ]]; then target="$STATE/base.raw";
-      else target="$STATE/canvases/${name%.raw}/guest.raw"; fi
-      cp --reflink=never --sparse=never "$disk" "$target"
-    done
-    [[ ! -f "$BACKUP/manager.py" ]] || install -m 0644 "$BACKUP/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
-    [[ ! -f "$BACKUP/runtime_options.py" ]] || install -m 0644 "$BACKUP/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
-    [[ ! -f "$BACKUP/agora-runtime@.service" ]] || install -m 0644 "$BACKUP/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
-    if [[ -f "$BACKUP/agent-update.py" && -d "$BACKUP/agent" ]]; then
-      cp -a "$BACKUP/agent/." /usr/local/lib/agora-hypervisor/guest/
-      install -m 0644 "$BACKUP/agent-update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
+    echo 'Upgrade failed; restoring previous files and manager.' >&2
+    if (( ! NO_BACKUP )); then
+      for disk in "$BACKUP"/*.raw; do
+        [[ -f "$disk" ]] || continue
+        name=${disk##*/}
+        if [[ "$name" == base.raw ]]; then target="$STATE/base.raw";
+        else target="$STATE/canvases/${name%.raw}/guest.raw"; fi
+        cp --reflink=never --sparse=never "$disk" "$target"
+      done
+    fi
+    [[ ! -f "$META_BACKUP/manager.py" ]] || install -m 0644 "$META_BACKUP/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
+    [[ ! -f "$META_BACKUP/desktop_h264.py" ]] || install -m 0644 "$META_BACKUP/desktop_h264.py" /usr/local/lib/agora-hypervisor/desktop_h264.py
+    [[ ! -f "$META_BACKUP/runtime_options.py" ]] || install -m 0644 "$META_BACKUP/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
+    [[ ! -f "$META_BACKUP/agora-runtime@.service" ]] || install -m 0644 "$META_BACKUP/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
+    [[ ! -f "$META_BACKUP/agora-qemu-runtime@.service" ]] || install -m 0644 "$META_BACKUP/agora-qemu-runtime@.service" /etc/systemd/system/agora-qemu-runtime@.service
+    if [[ -f "$META_BACKUP/agent-update.py" && -d "$META_BACKUP/agent" ]]; then
+      cp -a "$META_BACKUP/agent/." /usr/local/lib/agora-hypervisor/guest/
+      install -m 0644 "$META_BACKUP/agent-update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
     fi
     systemctl daemon-reload
-    [[ ! -f "$BACKUP/vmlinuz" ]] || cp "$BACKUP/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/vmlinuz
+    [[ ! -f "$META_BACKUP/vmlinuz" ]] || cp "$META_BACKUP/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/vmlinuz
     systemctl start agora-runtime-manager.service
     for unit in "${ACTIVE[@]}"; do systemctl start "$unit"; done
   fi
+  rm -rf "$TEMP"
   exit "$result"
 }
 trap cleanup EXIT
-cp /usr/local/lib/agora-hypervisor/runtime-manager.py "$BACKUP/manager.py"
-cp /usr/local/lib/agora-hypervisor/runtime_options.py "$BACKUP/runtime_options.py"
-cp /etc/systemd/system/agora-runtime@.service "$BACKUP/agora-runtime@.service"
-cp "$STATE/vmlinuz" "$BACKUP/vmlinuz"
+cp /usr/local/lib/agora-hypervisor/runtime-manager.py "$META_BACKUP/manager.py"
+[[ ! -f /usr/local/lib/agora-hypervisor/desktop_h264.py ]] || cp /usr/local/lib/agora-hypervisor/desktop_h264.py "$META_BACKUP/desktop_h264.py"
+cp /usr/local/lib/agora-hypervisor/runtime_options.py "$META_BACKUP/runtime_options.py"
+cp /etc/systemd/system/agora-runtime@.service "$META_BACKUP/agora-runtime@.service"
+[[ ! -f /etc/systemd/system/agora-qemu-runtime@.service ]] || cp /etc/systemd/system/agora-qemu-runtime@.service "$META_BACKUP/agora-qemu-runtime@.service"
+cp "$STATE/vmlinuz" "$META_BACKUP/vmlinuz"
 systemctl stop agora-runtime-manager.service
 for unit in "${ACTIVE[@]}"; do systemctl stop "$unit"; done
 for directory in "$STATE"/canvases/*; do
   [[ -f "$directory/guest.raw" ]] || continue
   canvas=${directory##*/}
-  cp --reflink=auto --sparse=always "$directory/guest.raw" "$BACKUP/$canvas.raw"
+  if (( ! NO_BACKUP )); then
+    cp --reflink=auto --sparse=always "$directory/guest.raw" "$BACKUP/$canvas.raw"
+  fi
   # Keep expanded capacity when replacing the OS image.
   OLD_SIZE=$(stat -c %s "$directory/guest.raw")
   BASE_SIZE=$(stat -c %s "$NEW/base.raw")
@@ -95,24 +123,32 @@ ALLOCATE
   chmod --reference="$directory/guest.raw" "$directory/guest.next"
   mv "$directory/guest.next" "$directory/guest.raw"
 done
-cp --reflink=auto --sparse=always "$STATE/base.raw" "$BACKUP/base.raw"
+if (( ! NO_BACKUP )); then
+  cp --reflink=auto --sparse=always "$STATE/base.raw" "$BACKUP/base.raw"
+fi
 mv "$NEW/base.raw" "$STATE/base.raw"
 cp "$NEW/vmlinuz" /usr/local/lib/agora-hypervisor/root/firmware/vmlinuz
 cp "$NEW/vmlinuz" "$STATE/vmlinuz"
 # Keep the lazy guest updater in sync with the upgraded image and manager.
 AGENT=/usr/local/lib/agora-hypervisor/guest
-cp -a "$AGENT" "$BACKUP/agent"
-cp /usr/local/lib/agora-hypervisor/runtime-agent-update.py "$BACKUP/agent-update.py"
-for file in runner.py terminal.py accounts.py notebook.py notebook_worker.py proof_notebook.py package_manager.py workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py artifact_worker.py lean_worker.py python_worker.py javascript_worker.cjs program_worker.py runtime_options.py; do
+cp -a "$AGENT" "$META_BACKUP/agent"
+cp /usr/local/lib/agora-hypervisor/runtime-agent-update.py "$META_BACKUP/agent-update.py"
+for file in runner.py terminal.py desktop.py accounts.py notebook.py notebook_worker.py proof_notebook.py package_manager.py workspace.py workspace-crdt.cjs containers.py paas.py fabric.py metrics.py artifact_worker.py lean_worker.py python_worker.py javascript_worker.cjs program_worker.py runtime_options.py; do
   install -m 0644 "$ROOT/runtime/guest/$file" "$AGENT/$file"
 done
 install -m 0644 "$ROOT/runtime/agent_update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
+install -m 0644 "$ROOT/runtime/desktop_h264.py" /usr/local/lib/agora-hypervisor/desktop_h264.py
 install -m 0644 "$ROOT/runtime/runtime_options.py" /usr/local/lib/agora-hypervisor/runtime_options.py
 install -m 0644 "$ROOT/runtime/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
 install -m 0644 "$ROOT/runtime/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
+install -m 0644 "$ROOT/runtime/agora-qemu-runtime@.service" /etc/systemd/system/agora-qemu-runtime@.service
 # Run generators so fstab mounts (e.g. a relocated canvases bind mount) resolve.
-systemd-analyze verify --generators=yes /etc/systemd/system/agora-runtime@.service
+systemd-analyze verify --generators=yes /etc/systemd/system/agora-runtime@.service /etc/systemd/system/agora-qemu-runtime@.service
 systemctl daemon-reload
 systemctl start agora-runtime-manager.service
 for unit in "${ACTIVE[@]}"; do systemctl start "$unit"; done
-printf 'Upgraded guests; rollback disks: %s\n' "$BACKUP"
+if (( NO_BACKUP )); then
+  printf 'Upgraded guests without rollback disks.\n'
+else
+  printf 'Upgraded guests; rollback disks: %s\n' "$BACKUP"
+fi

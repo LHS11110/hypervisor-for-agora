@@ -4,6 +4,7 @@ import json
 import importlib.util
 import os
 import pwd
+import re
 import shutil
 import socket
 import socketserver
@@ -17,6 +18,12 @@ from pathlib import Path
 _spec=importlib.util.spec_from_file_location('runtime_options',Path(__file__).with_name('runtime_options.py'))
 options=importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(options)
+_h264_path = Path(__file__).with_name('desktop_h264.py')
+desktop_h264 = None
+if _h264_path.is_file():
+    _h264_spec = importlib.util.spec_from_file_location('desktop_h264', _h264_path)
+    desktop_h264 = importlib.util.module_from_spec(_h264_spec)
+    _h264_spec.loader.exec_module(desktop_h264)
 
 STATE = Path('/var/lib/agora-runtime')
 CANVASES = STATE / 'canvases'
@@ -763,7 +770,7 @@ def execute(request, on_output=None):
         return gpu_request(canvas_id, request['request'])
     if action=='desktop':
         payload=request['request']
-        if not isinstance(payload,dict) or payload.get('operation') not in ('status','start','stop','launch_app','install_browser','activity'):
+        if not isinstance(payload,dict) or payload.get('operation') not in ('status','start','stop','launch_app','install_browser','install_desktop','telemetry','focus_window','activity'):
             raise ValueError('Invalid desktop request')
         if settings(canvas_id)['vmBackend']!='qemu':
             return {
@@ -1031,7 +1038,7 @@ def terminal_attach(request, handler):
                 refreshed=time.monotonic()
     finally:guest.close()
 
-def desktop_attach(request, handler):
+def desktop_attach(request, handler, ack_state=None):
     canvas_id = request.get('canvasId')
     owner = request.get('owner')
     mode = request.get('mode', 'private')
@@ -1045,6 +1052,8 @@ def desktop_attach(request, handler):
     if type(owner) is not int or owner <= 0 or mode not in ('private', 'shared') or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', session_id):
         raise ValueError('Invalid desktop attach request')
     if settings(canvas_id)['vmBackend'] != 'qemu':
+        if ack_state is not None:
+            ack_state['sent'] = True
         handler.connection.sendall((json.dumps({
             'ok': False,
             'error': 'DESKTOP_REQUIRES_QEMU',
@@ -1054,7 +1063,18 @@ def desktop_attach(request, handler):
     with guard:
         desktop_lock = locks.setdefault(canvas_id, threading.Lock())
     path = _terminal_guest_path(canvas_id, 'open', desktop_lock)
-    guest = open_guest_stream(path, 5006, timeout=12)
+    deadline = time.monotonic() + 13
+    guest = None
+    while True:
+        try:
+            guest = open_guest_stream(path, 5006, timeout=12)
+            break
+        except (ConnectionRefusedError, FileNotFoundError, OSError) as error:
+            if not any_running_unit(canvas_id):
+                raise Unavailable(f'QEMU VM이 종료되었습니다. agora-qemu-runtime@{canvas_id}.service 로그를 확인하세요.') from error
+            if time.monotonic() >= deadline:
+                raise Unavailable('Guest desktop did not become ready') from error
+            time.sleep(0.08)
     try:
         payload = {
             'operation': 'connect',
@@ -1077,27 +1097,104 @@ def desktop_attach(request, handler):
             ack_buf.extend(chunk)
         ack_line, _, extra = bytes(ack_buf).partition(b'\n')
         ack = json.loads(ack_line)
-        handler.connection.sendall(ack_line + b'\n')
         if not ack.get('ok'):
+            if ack_state is not None:
+                ack_state['sent'] = True
+            handler.connection.sendall(ack_line + b'\n')
             return
-        if extra:
-            handler.connection.sendall(extra)
-        handler.connection.settimeout(30)
-        guest.settimeout(30)
-        refreshed = time.monotonic()
-        while True:
-            readable, _, _ = select.select([handler.connection, guest], [], [], 5)
-            for source in readable:
-                data = handler.connection.recv(32768) if source is handler.connection else guest.recv(32768)
-                if not data:
+
+        # Optional hardware NVENC H.264 stream when browser supports WebCodecs and host ffmpeg+NVENC is ready.
+        want_transport = str(request.get('transport') or 'auto')
+        want_webcodecs = bool(request.get('webCodecs'))
+        bitrate_kbps = request.get('bitrateKbps', 5000)
+        fps = request.get('fps', 60)
+        hw_display = bool(ack.get('hwGpuDisplay'))
+        qemu_vnc_sock_path = CANVASES / str(canvas_id) / 'qemu-vnc.sock'
+        use_hw_sock = hw_display and qemu_vnc_sock_path.exists()
+
+        def _touch_canvas():
+            with guard:
+                if canvas_id not in locks or (STATE / 'deleted' / str(canvas_id)).exists():
+                    raise Unavailable('Deleted runtime')
+                last_used[canvas_id] = time.monotonic()
+
+        if want_transport != 'rfb' and want_webcodecs and desktop_h264 is not None and desktop_h264.nvenc_available():
+            if desktop_h264.acquire_nvenc_slot():
+                vnc_stream = None
+                try:
+                    if use_hw_sock:
+                        vnc_stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        vnc_stream.settimeout(5)
+                        vnc_stream.connect(str(qemu_vnc_sock_path))
+                        init_bytes = b''
+                    else:
+                        vnc_stream = guest
+                        init_bytes = extra
+                    desktop_h264.relay_h264_stream(
+                        handler.connection,
+                        handler.rfile,
+                        vnc_stream,
+                        ack,
+                        ack_state=ack_state,
+                        bitrate_kbps=bitrate_kbps,
+                        fps=fps,
+                        touch_fn=_touch_canvas,
+                        initial_bytes=init_bytes,
+                    )
                     return
-                (guest if source is handler.connection else handler.connection).sendall(data)
-            if time.monotonic() - refreshed >= 5:
-                with guard:
-                    if canvas_id not in locks or (STATE / 'deleted' / str(canvas_id)).exists():
-                        raise Unavailable('Deleted runtime')
-                    last_used[canvas_id] = time.monotonic()
-                refreshed = time.monotonic()
+                except Exception as err:
+                    print(f'h264 stream failed (falling back if pre-ack): {type(err).__name__}: {err}'[:400], file=sys.stderr, flush=True)
+                    if (ack_state is not None and ack_state.get('sent')) or not use_hw_sock:
+                        return
+                finally:
+                    if vnc_stream is not None and vnc_stream is not guest:
+                        try:
+                            vnc_stream.close()
+                        except OSError:
+                            pass
+                    desktop_h264.release_nvenc_slot()
+
+        # Standard RFB path (noVNC fallback or explicit RFB mode).
+        if use_hw_sock:
+            rfb_target = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            rfb_target.settimeout(5)
+            rfb_target.connect(str(qemu_vnc_sock_path))
+            extra_to_send = b''
+        else:
+            rfb_target = guest
+            extra_to_send = extra
+        try:
+            ack['transport'] = 'rfb'
+            if ack_state is not None:
+                ack_state['sent'] = True
+            handler.connection.sendall((json.dumps(ack) + '\n').encode())
+            if extra_to_send:
+                handler.connection.sendall(extra_to_send)
+            handler.connection.setblocking(False)
+            pending = handler.rfile.read1(131072)
+            handler.connection.settimeout(30)
+            rfb_target.settimeout(30)
+            if pending:
+                rfb_target.sendall(pending)
+            buf = bytearray(131072)
+            view = memoryview(buf)
+            refreshed = time.monotonic()
+            while True:
+                readable, _, _ = select.select([handler.connection, rfb_target], [], [], 5)
+                for source in readable:
+                    count = source.recv_into(view)
+                    if count <= 0:
+                        return
+                    (rfb_target if source is handler.connection else handler.connection).sendall(view[:count])
+                if time.monotonic() - refreshed >= 5:
+                    _touch_canvas()
+                    refreshed = time.monotonic()
+        finally:
+            if rfb_target is not guest:
+                try:
+                    rfb_target.close()
+                except OSError:
+                    pass
     finally:
         guest.close()
 
@@ -1118,10 +1215,18 @@ class Handler(socketserver.StreamRequestHandler):
             if isinstance(request,dict) and request.get('action')=='desktop_attach':
                 slots.release();request_slot.released=True
                 if not desktop_slots.acquire(blocking=False):raise Unavailable('Desktop stream capacity reached')
-                try:desktop_attach(request,self)
-                except (OSError,ValueError,Unavailable) as error:
-                    try:self.wfile.write((json.dumps({'ok':False,'error':'DESKTOP_UNAVAILABLE','message':str(error)[:240]})+'\n').encode());self.wfile.flush()
-                    except OSError:pass
+                ack_state={'sent':False}
+                try:desktop_attach(request,self,ack_state)
+                except (OSError,ValueError,TypeError,subprocess.SubprocessError,Unavailable) as error:
+                    print(f'desktop attach failed: {_describe(request)}: {type(error).__name__}: {error}'[:600], file=sys.stderr, flush=True)
+                    if not ack_state['sent']:
+                        try:self.connection.sendall((json.dumps({'ok':False,'error':'DESKTOP_UNAVAILABLE','message':str(error)[:240]})+'\n').encode())
+                        except OSError:pass
+                except Exception as error:
+                    print(f'desktop attach crashed: {_describe(request)}: {type(error).__name__}: {error}'[:600], file=sys.stderr, flush=True)
+                    if not ack_state['sent']:
+                        try:self.connection.sendall((json.dumps({'ok':False,'error':'DESKTOP_ERROR','message':str(error)[:240]})+'\n').encode())
+                        except OSError:pass
                 finally:desktop_slots.release()
                 return
             if isinstance(request,dict) and request.get('action')=='terminal_attach':

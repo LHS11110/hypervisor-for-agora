@@ -33,6 +33,7 @@ rm -f /usr/local/lib/agora-hypervisor/guest/cli_agent.py
 install -m 0644 "$ROOT/runtime/agent_update.py" /usr/local/lib/agora-hypervisor/runtime-agent-update.py
 install -m 0644 "$ROOT/runtime/agora-runtime-agent@.service" /etc/systemd/system/agora-runtime-agent@.service
 install -m 0644 "$ROOT/runtime/manager.py" /usr/local/lib/agora-hypervisor/runtime-manager.py
+install -m 0644 "$ROOT/runtime/desktop_h264.py" /usr/local/lib/agora-hypervisor/desktop_h264.py
 install -m 0644 "$ROOT/runtime/gpu_worker.py" /usr/local/lib/agora-hypervisor/gpu_worker.py
 install -m 0644 "$ROOT/runtime/agora-runtime@.service" /etc/systemd/system/agora-runtime@.service
 install -m 0644 "$ROOT/runtime/agora-qemu-runtime@.service" /etc/systemd/system/agora-qemu-runtime@.service
