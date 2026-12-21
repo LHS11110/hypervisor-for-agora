@@ -8,12 +8,12 @@ This repository's own scripts/workers are Apache-2.0 licensed. They download/ins
 | edk2 CLOUDHV firmware ch-97eeb7b09 | edk2 BSD-2-Clause-Patent and component-specific terms; inspect that firmware build's complete license inventory. |
 | Ubuntu 24.04 guest image/kernel | Ubuntu contains many licenses; Linux GPL-2.0 and other component obligations apply when conveying images. A download checksum/GPG signature is not a source/license bundle. |
 | Clang/LLVM runtime and JIT worker libraries | Apache-2.0 WITH LLVM-exception and each linked library's terms. |
-| GCC/OpenJDK, Python, Node, Bash and installed packages | Each runtime/library retains its own license, including relevant GPL/classpath/runtime exceptions. Keep guest package copyright files. |
+| GCC/OpenJDK, rustc, Cargo, Python, Node, Bash and installed packages | Each runtime/library retains its own license, including relevant GPL/classpath/runtime exceptions. Keep guest package copyright files. |
 | Automerge 3.5.0 (`@automerge/automerge`) | MIT. Bundled into `runtime/guest/workspace-crdt.cjs` by `runtime/workspace/build.mjs`; the bundle header carries the full upstream LICENSE text. esbuild is a build-time tool only and is not shipped. |
 | Lean 4 toolchain (`leanprovercommunity/lean4` stage) | Apache-2.0. Copied into the guest at `/opt/agora/proof/lean`; keep the toolchain's LICENSE files when conveying the image. |
 | Rocq Prover 9.1.1 (`rocq/rocq-prover` stage, OCaml/opam switch) | Rocq is LGPL-2.1-only; OCaml and opam packages carry their own (mostly LGPL-2.1 with linking exception) terms. Copied into the guest at `/opt/agora/proof/rocq`; when conveying the image, keep the license files and provide or offer the corresponding source. |
 | Python, Node.js and Eclipse Temurin base images used as build stages | Python PSF-2.0, Node.js MIT (plus bundled dependency notices), Temurin GPL-2.0 with Classpath Exception. Runtimes copied into the guest keep their license directories. |
-| Maven/pip/npm packages installed by users | Per-package licenses vary and are not covered by this repository's license. |
+| Maven/pip/npm/Cargo packages installed by users | Per-package licenses vary and are not covered by this repository's license. |
 
 Downloaded firmware, guest disks, caches, binaries and snapshots are excluded by `.gitignore`. The Git source does not ship them. Before distributing a VM image, executable or appliance, create an exact package/binary inventory, preserve LICENSE/NOTICE files and provide corresponding source or a valid source offer where required. This audit does not establish compliance of a future combined VM image.
 

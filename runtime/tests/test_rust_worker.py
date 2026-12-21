@@ -50,11 +50,16 @@ class RustWorkerTests(unittest.TestCase):
                             actions=['execute','build','execute'] if mode=='precompiled' else ['execute','execute']
                             for action in actions:
                                 parent.sendall(json.dumps(dict(action=action,code=CODE,stdinProvided=True)).encode()+b'\n')
+                            # A rejected build must report diagnostics and never run stale code.
+                            bad_action='build' if mode=='precompiled' else 'execute'
+                            parent.sendall(json.dumps(dict(action=bad_action,code='fn main(){let n: u32 = "bad";}')).encode()+b'\n')
                             parent.shutdown(socket.SHUT_WR)
                             output=worker.communicate(timeout=30)[0].decode()
                             self.assertEqual(worker.returncode,0,output)
                             with parent.makefile('rb') as replies:
                                 codes=[json.loads(line)['exitCode'] for line in replies]
+                            self.assertNotEqual(codes.pop(),0,output)
+                            self.assertIn('E0308',output)
                             self.assertEqual(codes,[1,0,0] if mode=='precompiled' else [0,0],output)
                             self.assertEqual(output.splitlines().count('42'),1 if mode=='precompiled' else 2)
 

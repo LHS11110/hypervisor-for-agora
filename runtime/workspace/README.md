@@ -23,5 +23,3 @@ Tests operate on temporary directories, including the real bundled merge worker:
 ```bash
 python3 -m unittest discover -s runtime/tests -p test_workspace.py -v
 ```
-
-The matching VS Code web extension and complete setup instructions are in `IRADE/agora-workspace/README.md` in the sibling IRADE repository.
